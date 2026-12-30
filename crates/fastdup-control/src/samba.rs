@@ -498,7 +498,6 @@ mod tests {
                 .copied();
             match action {
                 Some("is-active") => *active.borrow(),
-                Some("stop") => false,
                 Some("kill") => {
                     *active.borrow_mut() = false;
                     true

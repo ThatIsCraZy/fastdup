@@ -570,19 +570,19 @@ impl<I: Clone + StorageIo> OnlineSimilarityRepository<I> {
                 })
                 .peekable();
             if buckets.peek().is_some() {
-                let run = Arc::new(self.repository.publish_buckets(
+                let (run, hash) = self.repository.publish_buckets(
                     generation,
                     SIMILARITY_REPRESENTATIVE_PROFILE_CURRENT,
                     buckets,
-                )?);
+                )?;
                 refs.push(RunRef {
                     generation,
                     first: sequence,
                     last: sequence,
                     level: 0,
-                    hash: self.repository.family_hash(generation)?,
+                    hash,
                 });
-                runs.push(run);
+                runs.push(Arc::new(run));
             }
         }
         while let Some(start) = (0..refs.len().saturating_sub(3)).find(|&start| {
@@ -634,18 +634,16 @@ impl<I: Clone + StorageIo> OnlineSimilarityRepository<I> {
                 }
                 newest.map(Ok)
             });
-            let run = Arc::new(self.repository.publish_buckets(
-                generation,
-                bucket_profile,
-                merge,
-            )?);
+            let (run, hash) = self
+                .repository
+                .publish_buckets(generation, bucket_profile, merge)?;
             drop(cursors);
             let reference = RunRef {
                 generation,
                 first: refs[start].first,
                 last: refs[start + 3].last,
                 level: refs[start].level + 1,
-                hash: self.repository.family_hash(generation)?,
+                hash,
             };
             for (reference, run) in refs[start..start + 4].iter().zip(&runs[start..start + 4]) {
                 publisher
@@ -653,7 +651,7 @@ impl<I: Clone + StorageIo> OnlineSimilarityRepository<I> {
                     .push((reference.generation, Arc::downgrade(run)));
             }
             refs.splice(start..start + 4, [reference]);
-            runs.splice(start..start + 4, [run]);
+            runs.splice(start..start + 4, [Arc::new(run)]);
             self.compactions.fetch_add(1, Ordering::Relaxed);
         }
         if refs.len() > MAX_FAMILIES {
@@ -673,11 +671,23 @@ impl<I: Clone + StorageIo> OnlineSimilarityRepository<I> {
             .flatten()
             .flat_map(|h| h.runs.iter().map(|r| r.generation))
             .collect();
+        // A compaction retires at least four families together. All their
+        // unlinks follow the durable head, so a single directory sync covers
+        // the batch. Retain the retry list if even that final sync fails.
+        let mut removed = Vec::new();
         publisher.retired.retain(|(generation, weak)| {
-            keep.contains(generation)
+            if keep.contains(generation)
                 || weak.strong_count() != 0
-                || self.repository.remove_family(*generation).is_err()
+                || self.repository.unlink_retired_family(*generation).is_err()
+            {
+                return true;
+            }
+            removed.push((*generation, weak.clone()));
+            false
         });
+        if !removed.is_empty() && self.repository.storage().sync_root().is_err() {
+            publisher.retired.extend(removed);
+        }
         Ok(())
     }
 
@@ -691,17 +701,25 @@ impl<I: Clone + StorageIo> OnlineSimilarityRepository<I> {
         let storage = self.repository.storage();
         let name = HEAD_NAMES[slot];
         let bytes = head.encode()?;
-        if !storage.exists(name)? {
+        // An established slot already has a durable name and exactly one
+        // block of logical contents. Only creation and repair need sizing
+        // and a directory barrier. Compare the canonical image, including
+        // its digest, once without decoding and re-encoding it again.
+        let established = publisher.heads[slot].is_some();
+        if !established && !storage.exists(name)? {
             storage.create_new(name)?;
         }
         storage.write_at(name, 0, &bytes)?;
-        storage.set_len(name, HEAD_BYTES as u64)?;
-        let observed = storage.read_exact_at(name, 0, HEAD_BYTES)?;
-        if Head::decode(&observed)? != head {
+        if !established {
+            storage.set_len(name, HEAD_BYTES as u64)?;
+        }
+        if storage.read_exact_at(name, 0, HEAD_BYTES)? != bytes {
             return Err(Error::IdentityMismatch);
         }
         storage.sync_file(name)?;
-        storage.sync_root()?;
+        if !established {
+            storage.sync_root()?;
+        }
         publisher.heads[slot] = Some(head.clone());
         publisher.head = Some(head);
         *self.current.write().expect("Similarity generation lock") =

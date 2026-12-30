@@ -399,7 +399,7 @@ fn print_csv(
     dictionary: Option<&ReductionDictionary>,
 ) {
     let dictionary_id = dictionary.map_or_else(|| "-".to_owned(), |value| encode_hex(value.id()));
-    let dictionary_bytes = dictionary.map_or(0, ReductionDictionary::len);
+    let dictionary_bytes = dictionary.map_or(0, |value| value.bytes().len());
     println!(
         concat!(
             "{},{},{},{},{},{},",

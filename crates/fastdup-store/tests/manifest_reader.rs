@@ -1,7 +1,9 @@
+mod common;
+
+use common::test_root;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastdup_format::{
     ChunkId, ContainerId, ExactIndexEntry, ExactIndexProfileId, ManifestExtent, ManifestLeaf,
@@ -108,20 +110,9 @@ impl StorageIo for RangeTrackingStorage {
     }
 }
 
-fn unique_test_root(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("test clock must be after the Unix epoch")
-        .as_nanos();
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!("{name}-{}-{nonce}", std::process::id()))
-}
-
 #[test]
 fn huge_fill_hole_and_verified_data_are_read_byte_exactly_without_file_materialization() {
-    let root = unique_test_root("manifest-reader");
+    let root = test_root("manifest-reader");
     let containers = ContainerRepository::new(
         FsStorageIo::open(&root).expect("create workspace-local container repository"),
     );
@@ -160,7 +151,7 @@ fn huge_fill_hole_and_verified_data_are_read_byte_exactly_without_file_materiali
     assert_eq!(file.logical_size(), fill_length + 17);
     assert_eq!(file.read_at(file.logical_size(), 1).unwrap(), b"");
 
-    let container_path = root.join(format!("{}.fdc", "81".repeat(16)));
+    let container_path = root.path().join(format!("{}.fdc", "81".repeat(16)));
     let mut container_bytes = std::fs::read(&container_path).expect("read bounded test container");
     container_bytes[8192 + 4_288] ^= 1;
     std::fs::write(&container_path, container_bytes).expect("inject durable test corruption");
@@ -175,7 +166,7 @@ fn huge_fill_hole_and_verified_data_are_read_byte_exactly_without_file_materiali
 
 #[test]
 fn a_long_lived_manifest_reader_pins_exact_only_for_each_bounded_read() {
-    let root = unique_test_root("manifest-reader-exact-pin-drain");
+    let root = test_root("manifest-reader-exact-pin-drain");
     let storage = FsStorageIo::open(&root).expect("open shared test repository");
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
@@ -243,8 +234,8 @@ fn a_long_lived_manifest_reader_pins_exact_only_for_each_bounded_read() {
 
 #[test]
 fn adjacent_chunks_in_one_encoding_record_need_one_data_range_read() {
-    let root = unique_test_root("manifest-reader-one-record-read");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-reader-one-record-read");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -322,8 +313,8 @@ fn adjacent_chunks_in_one_encoding_record_need_one_data_range_read() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn adjacent_chunks_prefer_active_locations_in_the_same_container() {
-    let root = unique_test_root("manifest-reader-local-location");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-reader-local-location");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -432,8 +423,8 @@ fn adjacent_chunks_prefer_active_locations_in_the_same_container() {
 
 #[test]
 fn adjacent_record_coalescing_never_exceeds_the_storage_range_bound() {
-    let root = unique_test_root("manifest-reader-bounded-record-coalescing");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-reader-bounded-record-coalescing");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -499,8 +490,8 @@ fn adjacent_record_coalescing_never_exceeds_the_storage_range_bound() {
 
 #[test]
 fn repeated_chunk_in_one_read_reuses_exact_lookup_scratch_and_record_decode() {
-    let root = unique_test_root("manifest-reader-repeated-exact-key");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-reader-repeated-exact-key");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -565,8 +556,8 @@ fn repeated_chunk_in_one_read_reuses_exact_lookup_scratch_and_record_decode() {
 fn dependent_reads_reuse_verified_bases_across_requests_but_scrub_reads_storage() {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root("manifest-base-cache");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-base-cache");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -673,18 +664,26 @@ fn dependent_reads_reuse_verified_bases_across_requests_but_scrub_reads_storage(
     assert_eq!(cache.status().resident_bytes(), 0);
 }
 
-#[test]
-fn sequential_reads_prefetch_following_chunks_into_the_application_cache() {
+const SEQUENTIAL_CHUNK: usize = 64 * 1024;
+
+fn sequential_fixture(
+    root: &Path,
+    count: u8,
+) -> (
+    VerifiedManifestFile<RangeTrackingStorage>,
+    RangeTrackingStorage,
+    Arc<fastdup_store::VerifiedReadCache>,
+    Vec<Vec<u8>>,
+) {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root("manifest-sequential-prefetch");
-    let storage = RangeTrackingStorage::open(&root);
+    let storage = RangeTrackingStorage::open(root);
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         NonZeroUsize::new(4).unwrap(),
     )));
-    let chunk_len = 64 * 1_024_usize;
-    let chunks: Vec<Vec<u8>> = (0..8_u8)
+    let chunk_len = SEQUENTIAL_CHUNK;
+    let chunks: Vec<Vec<u8>> = (0..count)
         .map(|index| vec![0x30 + index; chunk_len])
         .collect();
     let mut entries = Vec::new();
@@ -732,6 +731,85 @@ fn sequential_reads_prefetch_following_chunks_into_the_application_cache() {
         .unwrap()
         .with_active_index(&active)
         .with_verified_read_cache(Arc::clone(&cache));
+    storage.clear_range_reads();
+    (file, storage, cache, chunks)
+}
+
+#[test]
+fn sequential_large_batches_read_only_requested_records() {
+    let root = test_root("manifest-large-batch");
+    let (file, storage, cache, chunks) = sequential_fixture(root.path(), 24);
+    let batch = 8 * SEQUENTIAL_CHUNK;
+    for i in 0..2 {
+        let start = u64::try_from(i * batch).unwrap();
+        assert_eq!(
+            file.read_at(start, u32::try_from(batch).unwrap()).unwrap(),
+            chunks[i * 8..(i + 1) * 8].concat()
+        );
+    }
+    assert_eq!(cache.status().misses(), 16);
+    assert_eq!(cache.status().hits(), 0);
+    for index in 16..24 {
+        let unused = format!("{}.fdc", format!("{:02x}", 0xd0 + index).repeat(16));
+        assert!(
+            storage
+                .data_range_reads()
+                .iter()
+                .all(|(name, _, _)| name != &unused)
+        );
+    }
+}
+
+#[test]
+fn large_streams_prefer_free_data_space_and_keep_the_next_boundary() {
+    let root = test_root("manifest-stream");
+    let (file, storage, cache, chunks) = sequential_fixture(root.path(), 45);
+    let content = chunks.concat();
+    let batch = 8 * SEQUENTIAL_CHUNK;
+    let read = |start: usize, len: usize| {
+        assert_eq!(
+            file.read_at(start.try_into().unwrap(), len.try_into().unwrap())
+                .unwrap(),
+            content[start..start + len]
+        );
+    };
+    read(0, batch);
+    let first = cache.status();
+    assert!(first.compression_attempts() > 0);
+    for i in 1..5 {
+        read(i * batch, batch);
+    }
+    let streamed = cache.status();
+    assert!(streamed.compression_bypasses() > first.compression_bypasses());
+    assert!(streamed.compression_attempts() < first.compression_attempts() + 4);
+    assert!(streamed.resident_bytes() <= streamed.verified_share_limit_bytes());
+    assert!(streamed.entry_count() < 40);
+    assert_eq!(streamed.evictions(), 0);
+    let split = 5 * batch + batch / 2 + SEQUENTIAL_CHUNK / 2;
+    read(5 * batch, split - 5 * batch);
+    assert!(cache.status().compression_attempts() > streamed.compression_attempts());
+    storage.clear_range_reads();
+    let before = cache.status().hits();
+    read(split, SEQUENTIAL_CHUNK / 2);
+    assert_eq!(cache.status().hits(), before + 1);
+    assert_eq!(storage.data_range_reads().len(), 0);
+
+    // Reread a complete batch dropped on first demand. Its second
+    // occurrence should now qualify even with the warm-up space full.
+    read(3 * batch, batch);
+    let before = cache.status();
+    read(4 * batch, batch);
+    assert!(cache.status().compression_attempts() > before.compression_attempts());
+    storage.clear_range_reads();
+    read(4 * batch, batch);
+    assert_eq!(storage.data_range_reads().len(), 0);
+}
+
+#[test]
+fn sequential_reads_prefetch_following_chunks_into_the_application_cache() {
+    let root = test_root("manifest-sequential-prefetch");
+    let (file, storage, cache, chunks) = sequential_fixture(root.path(), 8);
+    let chunk_len = SEQUENTIAL_CHUNK;
     let name_of = |index: usize| format!("{}.fdc", format!("{:02x}", 0xd0 + index).repeat(16));
     let read_chunk = |index: usize| {
         file.read_at(
@@ -743,6 +821,7 @@ fn sequential_reads_prefetch_following_chunks_into_the_application_cache() {
     assert_eq!(read_chunk(0), chunks[0]);
     storage.clear_range_reads();
     assert_eq!(read_chunk(1), chunks[1]);
+    assert_eq!(cache.status().misses(), 2, "prefetch is not demand");
     assert!(
         storage.data_range_reads().len() > 1,
         "the second sequential read must also prefetch following chunks"
@@ -771,8 +850,8 @@ fn sequential_reads_prefetch_following_chunks_into_the_application_cache() {
 fn coalesced_raw_cache_compacts_without_retaining_shared_encoded_backing() {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root("manifest-raw-backing-cache");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-raw-backing-cache");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     containers.install_cpu_admission(Arc::new(fastdup_store::WorkerPermits::new(
         std::num::NonZeroUsize::new(4).unwrap(),
@@ -836,7 +915,7 @@ fn coalesced_raw_cache_compacts_without_retaining_shared_encoded_backing() {
 fn shared_manifest_reply_retains_verified_owner_and_slice_coordinates() {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root("manifest-shared-reply");
+    let root = test_root("manifest-shared-reply");
     let containers = ContainerRepository::new(FsStorageIo::open(&root).unwrap());
     let payload = b"0123456789abcdef";
     containers
@@ -882,11 +961,10 @@ fn shared_manifest_reply_retains_verified_owner_and_slice_coordinates() {
     );
 }
 
-fn shared_extent_fixture(label: &str) -> (VerifiedManifestFile<FsStorageIo>, Vec<u8>) {
+fn shared_extent_fixture(root: &Path) -> (VerifiedManifestFile<FsStorageIo>, Vec<u8>) {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root(label);
-    let storage = FsStorageIo::open(&root).unwrap();
+    let storage = FsStorageIo::open(root).unwrap();
     let containers = ContainerRepository::new(storage.clone());
     let first = vec![0x51; 128 * 1024];
     let second = vec![0x72; 128 * 1024];
@@ -939,7 +1017,8 @@ fn shared_extent_fixture(label: &str) -> (VerifiedManifestFile<FsStorageIo>, Vec
 
 #[test]
 fn multiple_data_extents_share_reply_owner_and_sparse_suffix_assembles_correctly() {
-    let (file, expected) = shared_extent_fixture("manifest-multiple-shared-reply");
+    let root = test_root("manifest-multiple-shared-reply");
+    let (file, expected) = shared_extent_fixture(root.path());
     let whole = file.read_shared_at(0, 256 * 1024).unwrap();
     let left = file.read_shared_at(0, 128 * 1024).unwrap();
     let across = file.read_shared_at(128 * 1024 - 7, 19).unwrap();
@@ -965,7 +1044,8 @@ fn multiple_data_extents_share_reply_owner_and_sparse_suffix_assembles_correctly
 fn shared_extent_reply_microbenchmark() {
     use std::hint::black_box;
     use std::time::Instant;
-    let (file, expected) = shared_extent_fixture("manifest-multiple-shared-benchmark");
+    let root = test_root("manifest-multiple-shared-benchmark");
+    let (file, expected) = shared_extent_fixture(root.path());
     assert_eq!(file.read_shared_at(0, 256 * 1024).unwrap(), expected);
     for length in [4096, 65536, 262_144] {
         let offset = 131_072 - u64::from(length / 2);
@@ -998,8 +1078,8 @@ fn shared_extent_reply_microbenchmark() {
 
 #[test]
 fn live_publication_batches_one_record_without_exact_activation() {
-    let root = unique_test_root("live-publication-batch");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("live-publication-batch");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let chunks = (0_u32..32)
         .map(|chunk| {
@@ -1051,8 +1131,8 @@ fn live_publication_batches_one_record_without_exact_activation() {
 
 #[test]
 fn manifest_reads_follow_index_turnover_without_container_scans() {
-    let root = unique_test_root("manifest-reader-index-turnover-no-scan");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-reader-index-turnover-no-scan");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let mut entries = Vec::new();
     let mut payload = Vec::new();
@@ -1087,7 +1167,11 @@ fn manifest_reads_follow_index_turnover_without_container_scans() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|name| name.ends_with(".fdc"))
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdc")
+        })
         .count();
     let transition = indexes.append_level_zero(profile, entries.clone()).unwrap();
     let drain = transition.into_retired().unwrap();
@@ -1102,7 +1186,11 @@ fn manifest_reads_follow_index_turnover_without_container_scans() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|name| name.ends_with(".fdc"))
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdc")
+        })
         .count();
     eprintln!("full Container reads before index turnover={before}, after={after}");
     assert_eq!(before, 0);
@@ -1115,14 +1203,11 @@ fn manifest_reads_follow_index_turnover_without_container_scans() {
         assert!(transition.into_retired().unwrap().is_drained());
         storage.full_reads.lock().unwrap().clear();
         assert_eq!(file.read_at(0, 4096).unwrap(), payload[..4096]);
-        assert!(
-            !storage
-                .full_reads
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|name| name.ends_with(".fdc"))
-        );
+        assert!(!storage.full_reads.lock().unwrap().iter().any(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdc")
+        }));
     }
     let name = format!("{}.fdc", "09".repeat(16));
     storage
@@ -1141,8 +1226,8 @@ fn manifest_reads_follow_index_turnover_without_container_scans() {
 fn cache_working_set_change(label: &str, reads: usize) -> (usize, usize, std::time::Duration) {
     use fastdup_store::{MemoryPressureSnapshot, VerifiedReadCache, VerifiedReadCacheConfig};
     use std::num::NonZeroUsize;
-    let root = unique_test_root(label);
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root(label);
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let chunks = [
         vec![31; 65536],
@@ -1216,7 +1301,6 @@ fn cache_working_set_change(label: &str, reads: usize) -> (usize, usize, std::ti
     drop(file);
     drop(indexes);
     drop(active);
-    std::fs::remove_dir_all(root).unwrap();
     result
 }
 
@@ -1244,8 +1328,8 @@ fn cache_working_set_transition_benchmark() {
 #[test]
 fn recovery_verifier_decodes_a_shared_record_once_and_rechecks_on_the_next_pass() {
     use fastdup_store::{IndexedRequiredChunkVerifier, RequiredChunkVerifier};
-    let root = unique_test_root("recovery-shared-record");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("recovery-shared-record");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let chunks: Vec<_> = (1_u8..=16).map(|value| vec![value; 16384]).collect();
     let parts: Vec<_> = chunks.iter().map(Vec::as_slice).collect();
@@ -1296,8 +1380,8 @@ fn recovery_verifier_decodes_a_shared_record_once_and_rechecks_on_the_next_pass(
 #[ignore = "manual release-mode fresh recovery proof A/B"]
 fn recovery_record_proof_benchmark() {
     use fastdup_store::{IndexedRequiredChunkVerifier, RequiredChunkVerifier};
-    let root = unique_test_root("recovery-record-benchmark");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("recovery-record-benchmark");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let chunks: Vec<_> = (1_u8..=16).map(|value| vec![value; 16384]).collect();
     let parts: Vec<_> = chunks.iter().map(Vec::as_slice).collect();
@@ -1339,13 +1423,12 @@ fn recovery_record_proof_benchmark() {
             started.elapsed().as_nanos()
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn flex_dependent_reads_resolve_bases_by_record_length_without_namespace_scans() {
-    let root = unique_test_root("manifest-flex-base");
-    let storage = RangeTrackingStorage::open(&root);
+    let root = test_root("manifest-flex-base");
+    let storage = RangeTrackingStorage::open(root.path());
     let containers = ContainerRepository::new(storage.clone());
     let base = (0_u32..16384)
         .map(|i| u8::try_from(i % 251).unwrap())
@@ -1424,5 +1507,4 @@ fn flex_dependent_reads_resolve_bases_by_record_length_without_namespace_scans()
         .unwrap()
         .expect("an activated generation is audited");
     assert_eq!(audit.active_locations(), 3);
-    std::fs::remove_dir_all(root).unwrap();
 }

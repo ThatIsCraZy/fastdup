@@ -24,21 +24,6 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum EncodingCodec {
-    Raw,
-    Zstd,
-    ZstdPrefix,
-    SparseXor,
-}
-
-#[derive(Debug)]
-pub(super) struct DecodedEncodingRecord {
-    pub(super) codec: EncodingCodec,
-    pub(super) chunks: Vec<RawRecord>,
-    pub(super) logical_bytes: u64,
-}
-
 #[allow(clippy::too_many_lines)]
 pub(super) fn encode_zstd_record(chunks: &[&[u8]], level: i32) -> Result<Vec<u8>, FormatError> {
     let prehashed = chunks
@@ -239,13 +224,8 @@ pub(super) fn write_prehashed_zstd_metadata(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn decode_encoding_record(bytes: &[u8]) -> Result<DecodedEncodingRecord, FormatError> {
+pub(super) fn decode_encoding_record(bytes: &[u8]) -> Result<Vec<RawRecord>, FormatError> {
     decode_encoding_record_mode(bytes, true, None)
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn verify_encoding_record(bytes: &[u8]) -> Result<DecodedEncodingRecord, FormatError> {
-    decode_encoding_record_mode(bytes, false, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -253,7 +233,7 @@ pub(super) fn decode_encoding_record_mode(
     bytes: &[u8],
     retain_payloads: bool,
     backing: Option<(&Arc<Vec<u8>>, usize)>,
-) -> Result<DecodedEncodingRecord, FormatError> {
+) -> Result<Vec<RawRecord>, FormatError> {
     let validated = ValidatedRecord::new(bytes)?;
     if get_u16(bytes, 8) != FORMAT_VERSION
         || usize::from(get_u16(bytes, 10)) != RECORD_HEADER_BYTES
@@ -269,8 +249,6 @@ pub(super) fn decode_encoding_record_mode(
     }
     if get_u16(bytes, 12) == RAW_CODEC {
         let (chunk_id, payload) = decode_raw_record_validated(validated)?;
-        let logical_bytes =
-            u64::try_from(payload.len()).map_err(|_| FormatError::ArithmeticOverflow)?;
         let chunks = if retain_payloads {
             vec![RawRecord {
                 payload: if let Some((owner, start)) = backing {
@@ -289,11 +267,7 @@ pub(super) fn decode_encoding_record_mode(
         } else {
             Vec::new()
         };
-        return Ok(DecodedEncodingRecord {
-            codec: EncodingCodec::Raw,
-            chunks,
-            logical_bytes,
-        });
+        return Ok(chunks);
     }
     if is_zstd_prefix_codec(get_u16(bytes, 12)) {
         validate_zstd_prefix_record(bytes)?;
@@ -426,12 +400,7 @@ pub(super) fn decode_encoding_record_mode(
     } else {
         Vec::new()
     };
-    Ok(DecodedEncodingRecord {
-        codec: EncodingCodec::Zstd,
-        chunks,
-        logical_bytes: u64::try_from(decoded_length)
-            .map_err(|_| FormatError::ArithmeticOverflow)?,
-    })
+    Ok(chunks)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

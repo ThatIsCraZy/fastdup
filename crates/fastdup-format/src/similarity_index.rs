@@ -579,16 +579,6 @@ impl SimilarityIndexRunLayout {
             },
         })
     }
-
-    #[must_use]
-    pub const fn entry_count(self) -> usize {
-        self.identity.entry_count
-    }
-
-    #[must_use]
-    pub const fn bucket_reference_count(self) -> usize {
-        self.identity.bucket_reference_count
-    }
 }
 
 /// Allocation-bounded encoder for one immutable Similarity Run.
@@ -1115,11 +1105,6 @@ pub struct SimilarityIndexPage {
 
 impl SimilarityIndexPage {
     #[must_use]
-    pub const fn ordinal(&self) -> usize {
-        self.ordinal
-    }
-
-    #[must_use]
     pub fn entries(&self) -> &[SimilarityIndexEntry] {
         &self.entries
     }
@@ -1133,11 +1118,6 @@ pub struct SimilarityBucketPage {
 }
 
 impl SimilarityBucketPage {
-    #[must_use]
-    pub const fn ordinal(&self) -> usize {
-        self.ordinal
-    }
-
     #[must_use]
     pub fn references(&self) -> &[SimilarityBucketReference] {
         &self.references

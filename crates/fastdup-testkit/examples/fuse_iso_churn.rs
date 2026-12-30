@@ -267,14 +267,10 @@ fn run_workload(
                 return Ok(false);
             }
             parallel_read(options, &paths, &hashes, progress, deadline)?;
-            if progress.verified_files.load(Ordering::Relaxed)
-                < (cycle + 1)
+            Ok(progress.verified_files.load(Ordering::Relaxed)
+                >= (cycle + 1)
                     .checked_mul(options.variants)
-                    .expect("ASSERT: verified file goal cannot overflow")
-            {
-                return Ok(false);
-            }
-            Ok(true)
+                    .expect("ASSERT: verified file goal cannot overflow"))
         })();
         let cleanup_result = cleanup(&paths, progress);
         cleanup_result?;

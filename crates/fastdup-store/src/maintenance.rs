@@ -1563,7 +1563,6 @@ where
                 metrics,
             });
         }
-        let mut catalog_descriptor = snapshot.descriptor();
         let candidate_rows = shortlist
             .rows()
             .iter()
@@ -1632,6 +1631,7 @@ where
                 }
                 Err(error) => return Err(error),
             };
+        let mut catalog_descriptor = proof.catalog;
         let victim_bytes = proof.victim_bytes();
         let phase_started = Instant::now();
         self.check_cancellation()?;
@@ -3679,33 +3679,6 @@ pub struct ReverseDependencyGeneration {
     dependency_edges: u64,
 }
 
-impl ReverseDependencyGeneration {
-    #[must_use]
-    pub fn exact_activation(&self) -> ExactIndexActivationRecord {
-        self.exact_activation
-    }
-
-    #[must_use]
-    pub const fn protected_commit_generation(&self) -> Option<u64> {
-        self.protected_commit_generation
-    }
-
-    #[must_use]
-    pub fn required_chunks(&self) -> usize {
-        self.required_chunks.len()
-    }
-
-    #[must_use]
-    pub fn base_chunks(&self) -> usize {
-        self.stored_dependent_bases.len()
-    }
-
-    #[must_use]
-    pub const fn dependency_edges(&self) -> u64 {
-        self.dependency_edges
-    }
-}
-
 /// Opaque bounded authority for one candidate-local compaction. Construction
 /// fully verifies only selected victims and carries a Reverse Dependency
 /// Generation bound to the same Commit and Exact generations.
@@ -3750,11 +3723,6 @@ impl<X> OnlineGcRetirement<X> {
     }
 
     #[must_use]
-    pub const fn victim_bytes(&self) -> u64 {
-        self.victim_bytes
-    }
-
-    #[must_use]
     pub fn pins_drained(&self) -> bool {
         self.drain.is_drained()
     }
@@ -3766,11 +3734,6 @@ impl<X> OnlineGcRetirement<X> {
 }
 
 impl GcCandidateProof {
-    #[must_use]
-    pub const fn catalog(&self) -> GcCandidateCatalogDescriptor {
-        self.catalog
-    }
-
     #[must_use]
     pub fn victim_containers(&self) -> usize {
         self.victims.len()
@@ -3802,11 +3765,6 @@ impl GcCandidateProof {
     }
 
     #[must_use]
-    pub fn exact_activation(&self) -> ExactIndexActivationRecord {
-        self.reverse_dependencies.exact_activation
-    }
-
-    #[must_use]
     pub fn reverse_dependency_edges(&self) -> u64 {
         self.reverse_dependencies.dependency_edges
     }
@@ -3814,11 +3772,6 @@ impl GcCandidateProof {
     #[must_use]
     pub fn reverse_dependency_required_chunks(&self) -> usize {
         self.reverse_dependencies.required_chunks.len()
-    }
-
-    #[must_use]
-    pub const fn priority(&self) -> MaintenancePriority {
-        self.priority
     }
 }
 

@@ -24,62 +24,7 @@ fn check_large_manifest_edit(shrinking: bool) {
     containers.open_generation_allocator(1024).unwrap();
     let policy = PolicySetId::new([0xe9; 32]).unwrap();
     let generations = GenerationRepository::new(metadata.clone(), policy);
-    let initial = generations
-        .commit_namespace(&NamespaceRoot::new(4096, 2, 0, vec![], vec![]).unwrap())
-        .unwrap();
-    let half: Vec<_> = (0..131_072)
-        .map(|i| ManifestExtent::Fill {
-            logical_length: 512,
-            value: if i % 2 == 0 { 31 } else { 91 },
-        })
-        .collect();
-    let first = generations
-        .publish_manifest_successor(
-            SuccessorPredecessor::from_committed_record(initial),
-            &ManifestLeaf::new(67_108_864, half.clone()).unwrap(),
-        )
-        .unwrap();
-    let root = |length, manifest, sequence| {
-        NamespaceRoot::new(
-            4096,
-            3,
-            sequence,
-            vec![DurableInode::new(2, 0o640, 1000, 1000, 1, sequence, length, manifest).unwrap()],
-            vec![NamespaceEntry::new(1, 2, b"backup".to_vec()).unwrap()],
-        )
-        .unwrap()
-    };
-    let committed = generations
-        .commit_namespace_with_successor_proofs_using(
-            &root(67_108_864, first.summary().root(), 1),
-            &containers,
-            SuccessorPredecessor::from_committed_record(initial),
-            &[first],
-            &containers,
-        )
-        .unwrap();
-    let (record, files) = committed.into_parts();
-    let second = generations
-        .publish_manifest_append(
-            SuccessorPredecessor::from_committed_record(record),
-            files[0].manifest_summary().unwrap(),
-            &half,
-        )
-        .unwrap();
-    let summary = second.summary();
-    generations
-        .commit_namespace_with_successor_proofs_using(
-            &root(134_217_728, summary.root(), 2),
-            &containers,
-            SuccessorPredecessor::from_committed_record(record),
-            &[second],
-            &containers,
-        )
-        .unwrap();
-    assert!(
-        generations.read_manifest(summary.root()).is_err(),
-        "fixture must exceed the flat Manifest limit"
-    );
+    seed_large_manifest(&generations, &containers);
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
         generations.clone(),
@@ -163,6 +108,79 @@ fn check_large_manifest_edit(shrinking: bool) {
     drop(appliance);
     metadata.crash();
     data.crash();
+    check_recovered_edit(metadata, data, policy, inode, shrinking);
+    generations.scrub_all_with_data(&containers).unwrap();
+}
+
+fn seed_large_manifest(
+    generations: &GenerationRepository<MemoryStorageIo>,
+    containers: &ContainerRepository<MemoryStorageIo>,
+) {
+    let initial = generations
+        .commit_namespace(&NamespaceRoot::new(4096, 2, 0, vec![], vec![]).unwrap())
+        .unwrap();
+    let half: Vec<_> = (0..131_072)
+        .map(|i| ManifestExtent::Fill {
+            logical_length: 512,
+            value: if i % 2 == 0 { 31 } else { 91 },
+        })
+        .collect();
+    let first = generations
+        .publish_manifest_successor(
+            SuccessorPredecessor::from_committed_record(initial),
+            &ManifestLeaf::new(67_108_864, half.clone()).unwrap(),
+        )
+        .unwrap();
+    let root = |length, manifest, sequence| {
+        NamespaceRoot::new(
+            4096,
+            3,
+            sequence,
+            vec![DurableInode::new(2, 0o640, 1000, 1000, 1, sequence, length, manifest).unwrap()],
+            vec![NamespaceEntry::new(1, 2, b"backup".to_vec()).unwrap()],
+        )
+        .unwrap()
+    };
+    let committed = generations
+        .commit_namespace_with_successor_proofs_using(
+            &root(67_108_864, first.summary().root(), 1),
+            containers,
+            SuccessorPredecessor::from_committed_record(initial),
+            &[first],
+            containers,
+        )
+        .unwrap();
+    let (record, files) = committed.into_parts();
+    let second = generations
+        .publish_manifest_append(
+            SuccessorPredecessor::from_committed_record(record),
+            files[0].manifest_summary().unwrap(),
+            &half,
+        )
+        .unwrap();
+    let summary = second.summary();
+    generations
+        .commit_namespace_with_successor_proofs_using(
+            &root(134_217_728, summary.root(), 2),
+            containers,
+            SuccessorPredecessor::from_committed_record(record),
+            &[second],
+            containers,
+        )
+        .unwrap();
+    assert!(
+        generations.read_manifest(summary.root()).is_err(),
+        "fixture must exceed the flat Manifest limit"
+    );
+}
+
+fn check_recovered_edit(
+    metadata: MemoryStorageIo,
+    data: MemoryStorageIo,
+    policy: PolicySetId,
+    inode: fastdup_posix::InodeId,
+    shrinking: bool,
+) {
     let recovered = recover_mount(
         NamespaceConfig::default(),
         &GenerationRepository::new(metadata, policy),
@@ -215,7 +233,6 @@ fn check_large_manifest_edit(shrinking: bool) {
             vec![91, 91, 91, 91, b'T', b'A', b'I', b'L']
         })
     );
-    generations.scrub_all_with_data(&containers).unwrap();
 }
 
 #[test]

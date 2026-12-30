@@ -1,29 +1,6 @@
-//! x86-64 SIMD kernels for deterministic Similarity fingerprinting.
+//! x86-64 SIMD kernels for bounded Sparse-XOR encoding.
 
 #![allow(unsafe_code)]
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct VoteDeltas([i16; 8]);
-
-#[repr(C, align(32))]
-struct VoteDeltaTable([VoteDeltas; 256]);
-
-const VOTE_DELTAS: VoteDeltaTable = VoteDeltaTable(build_vote_deltas());
-
-const fn build_vote_deltas() -> [VoteDeltas; 256] {
-    let mut table = [VoteDeltas([0; 8]); 256];
-    let mut byte = 0_usize;
-    while byte < table.len() {
-        let mut bit = 0_usize;
-        while bit < 8 {
-            table[byte].0[bit] = if byte & (1 << bit) == 0 { -1 } else { 1 };
-            bit += 1;
-        }
-        byte += 1;
-    }
-    table
-}
 
 #[must_use]
 pub(crate) fn available() -> bool {
@@ -33,27 +10,6 @@ pub(crate) fn available() -> bool {
 fn available_avx512() -> bool {
     std::arch::is_x86_feature_detected!("avx512f")
         && std::arch::is_x86_feature_detected!("avx512bw")
-}
-
-/// Adds the 512 sign votes represented by eight 64-bit words.
-///
-/// The safe seam is callable only after [`available`] selected AVX2. Durable
-/// fingerprint semantics remain defined by the scalar implementation in the
-/// parent module.
-pub(crate) fn update_votes(votes: &mut [i16; 512], words: [u64; 8]) {
-    assert!(
-        available(),
-        "ASSERT: Similarity AVX2 dispatch is feature-gated"
-    );
-    // SAFETY: runtime detection above establishes AVX2. The kernel accesses
-    // exactly 512 initialized i16 votes and immutable aligned table entries.
-    // Profile v1 admits at most 4096 additions, checked by its accumulator.
-    if available_avx512() {
-        // SAFETY: feature detection proves AVX-512F/BW; fixed arrays bound all loads.
-        unsafe { update_votes_avx512(votes, words) };
-    } else {
-        unsafe { update_votes_avx2(votes, words) };
-    }
 }
 
 /// Returns false as soon as the canonical payload cannot fit the cost cap.
@@ -244,96 +200,16 @@ unsafe fn scan_sparse_xor_avx512(
     true
 }
 
-#[target_feature(enable = "avx2")]
-#[allow(clippy::cast_ptr_alignment)]
-unsafe fn update_votes_avx2(votes: &mut [i16; 512], words: [u64; 8]) {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm_load_si128, _mm256_add_epi16, _mm256_loadu_si256, _mm256_set_m128i,
-        _mm256_storeu_si256,
-    };
-
-    for (word_ordinal, word) in words.into_iter().enumerate() {
-        let word_bytes = word.to_le_bytes();
-        for (pair_ordinal, pair) in word_bytes.chunks_exact(2).enumerate() {
-            let vote_offset = word_ordinal * 64 + pair_ordinal * 16;
-            // SAFETY: both loop bounds prove the vote range and table entry
-            // contain sixteen i16 votes and two eight-i16 delta rows. Each
-            // VoteDeltas row is 16-byte aligned. No load touches a neighboring
-            // row, and the caller's v1 bound prevents signed vote overflow.
-            unsafe {
-                let current = _mm256_loadu_si256(votes.as_ptr().add(vote_offset).cast::<__m256i>());
-                let low = _mm_load_si128(
-                    VOTE_DELTAS.0[usize::from(pair[0])]
-                        .0
-                        .as_ptr()
-                        .cast::<__m128i>(),
-                );
-                let high = _mm_load_si128(
-                    VOTE_DELTAS.0[usize::from(pair[1])]
-                        .0
-                        .as_ptr()
-                        .cast::<__m128i>(),
-                );
-                let delta = _mm256_set_m128i(high, low);
-                _mm256_storeu_si256(
-                    votes.as_mut_ptr().add(vote_offset).cast::<__m256i>(),
-                    _mm256_add_epi16(current, delta),
-                );
-            }
-        }
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw")]
-#[allow(clippy::cast_ptr_alignment)]
-unsafe fn update_votes_avx512(votes: &mut [i16; 512], words: [u64; 8]) {
-    use std::arch::x86_64::{
-        __m512i, _mm512_add_epi16, _mm512_loadu_si512, _mm512_mask_blend_epi16, _mm512_set1_epi16,
-        _mm512_storeu_si512,
-    };
-    let minus = _mm512_set1_epi16(-1);
-    let plus = _mm512_set1_epi16(1);
-    for (word_index, word) in words.into_iter().enumerate() {
-        for half in 0..2 {
-            let offset = word_index * 64 + half * 32;
-            let mask = u32::try_from((word >> (half * 32)) & u64::from(u32::MAX))
-                .expect("masked to 32 bits");
-            let delta = _mm512_mask_blend_epi16(mask, minus, plus);
-            // SAFETY: offset is 0..=480 in steps of 32, so each unaligned
-            // 64-byte access is within votes. At most 4096 +/-1 additions
-            // are admitted by the fingerprint profile, preventing i16 overflow.
-            unsafe {
-                let pointer = votes.as_mut_ptr().add(offset).cast::<__m512i>();
-                let current = _mm512_loadu_si512(pointer);
-                _mm512_storeu_si512(pointer, _mm512_add_epi16(current, delta));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn avx512_matches_avx2_for_votes_and_sparse_xor_edges() {
+    fn avx512_matches_avx2_for_sparse_xor_edges() {
         if !available_avx512() {
             return;
         }
-        for seed in [0, u64::MAX, 0x965a_1032_5476_bafe] {
-            let words = std::array::from_fn(|i| seed.rotate_left(u32::try_from(i * 7).unwrap()));
-            let mut expected = [0i16; 512];
-            let mut actual = expected;
-            for _ in 0..4096 {
-                // SAFETY: this test is feature gated and the arrays have fixed kernel sizes.
-                unsafe {
-                    update_votes_avx2(&mut expected, words);
-                    update_votes_avx512(&mut actual, words);
-                }
-            }
-            assert_eq!(actual, expected);
-        }
-        for length in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4096, 262144] {
+        for length in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4096, 262_144] {
             let base: Vec<u8> = (0..length)
                 .map(|i| u8::try_from(i % 251).unwrap())
                 .collect();
@@ -368,32 +244,8 @@ mod tests {
     #[ignore = "release-mode AVX2/AVX-512 A/B on an AVX-512 host"]
     fn avx512_kernel_benchmark() {
         use std::{hint::black_box, time::Instant};
-        if !available_avx512() {
-            panic!("AVX-512F/BW host required");
-        }
-        let words = [0x96a5_1032_5476_bafe; 8];
-        for wide in [false, true] {
-            let mut samples = vec![];
-            for _ in 0..9 {
-                let mut votes = [0i16; 512];
-                let start = Instant::now();
-                for _ in 0..100_000 {
-                    votes.fill(0);
-                    unsafe {
-                        if wide {
-                            update_votes_avx512(black_box(&mut votes), black_box(words));
-                        } else {
-                            update_votes_avx2(black_box(&mut votes), black_box(words));
-                        }
-                    }
-                    black_box(&votes);
-                }
-                samples.push(start.elapsed().as_nanos() / 100_000);
-            }
-            samples.sort_unstable();
-            eprintln!("votes avx512={wide} ns_per_update={}", samples[4]);
-        }
-        let base = vec![19u8; 262144];
+        assert!(available_avx512(), "AVX-512F/BW host required");
+        let base = vec![19u8; 262_144];
         let mut target = base.clone();
         for i in (0..target.len()).step_by(4096) {
             target[i] ^= 0xa5;
@@ -429,38 +281,6 @@ mod tests {
             }
             samples.sort_unstable();
             eprintln!("sparse_xor avx512={wide} ns_per_chunk={}", samples[4]);
-        }
-    }
-
-    #[test]
-    fn narrow_votes_match_i32_oracle_at_both_profile_extremes() {
-        if !available() {
-            return;
-        }
-        for words in [[0; 8], [u64::MAX; 8], [0x96a5_0123_fedc_ba78; 8]] {
-            let mut votes = [0_i16; 512];
-            let mut oracle = [0_i32; 512];
-            for _ in 0..4096 {
-                update_votes(&mut votes, words);
-                for (ordinal, word) in words.iter().enumerate() {
-                    for bit in 0..64 {
-                        oracle[ordinal * 64 + bit] += if word & (1 << bit) == 0 { -1 } else { 1 };
-                    }
-                }
-            }
-            assert_eq!(votes.map(i32::from), oracle);
-        }
-    }
-
-    #[test]
-    fn vote_delta_table_maps_low_to_high_bits_to_minus_or_plus_one() {
-        for byte in 0_u8..=u8::MAX {
-            for bit in 0..8 {
-                assert_eq!(
-                    VOTE_DELTAS.0[usize::from(byte)].0[bit],
-                    if byte & (1 << bit) == 0 { -1 } else { 1 }
-                );
-            }
         }
     }
 }

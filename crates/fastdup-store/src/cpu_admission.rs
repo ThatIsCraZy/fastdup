@@ -186,7 +186,7 @@ impl<'a> WorkerPermitLease<'a> {
     pub fn retire_worker(&self) {
         let previous = self
             .remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1).filter(|n| *n >= 1)
             })
             .expect("ASSERT: worker retirement retains the assembly permit");

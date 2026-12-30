@@ -210,6 +210,26 @@ struct ReductionBatchSnapshot<I> {
     exact: Option<ExactIndexGenerationPin<I>>,
 }
 
+// A wave has at most eight active targets. Only successes are shared: a
+// gate rejection for one target says nothing about another target's utility.
+// The directory lock never covers Exact lookup, storage or decompression.
+type BaseSlot = Arc<std::sync::Mutex<Option<fastdup_format::VerifiedChunkPayload>>>;
+
+#[derive(Default)]
+struct WaveBases(std::sync::Mutex<std::collections::BTreeMap<(ChunkId, u32), BaseSlot>>);
+
+impl WaveBases {
+    fn slot(&self, key: (ChunkId, u32)) -> BaseSlot {
+        Arc::clone(
+            self.0
+                .lock()
+                .expect("ASSERT: Base directory lock poisoned")
+                .entry(key)
+                .or_default(),
+        )
+    }
+}
+
 enum PreparedChunkTrial<'a> {
     Ready(PersistentChunkPlan),
     Trials(ChunkTrial<'a>),
@@ -306,8 +326,10 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
         I: Send + Sync,
     {
         let snapshot = self.pin_batch();
+        let intent = crate::ReadIntentScope::current();
         let preparation_workers = fingerprint_workers(targets, workers);
         let prepared = map_admitted(targets.to_vec(), preparation_workers, admission, |target| {
+            let _intent = crate::ReadIntentScope::enter(intent);
             let counters = self.counters.for_chunk(target.chunk_id());
             let fingerprint = timed_fingerprint(target.bytes(), counters)
                 .map_err(|_| SimilarityIndexStoreError::InvalidTarget)?;
@@ -361,49 +383,38 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
             if wave.is_empty() {
                 break;
             }
-            {
-                let mut bases = std::collections::BTreeMap::new();
-                let mut ready = Vec::new();
-                let mut pending = std::collections::VecDeque::from(wave);
-                while let Some((ordinal, mut trial, hint)) = pending.pop_front() {
-                    if let Some((candidate, base)) = self
-                        .read_next_trial_base(&mut trial, containers, cache, &snapshot, &mut bases)
+            // Look up and verify independent Bases on the same bounded
+            // workers as their codec trials. Cold misses for unrelated keys
+            // can overlap. No target speculates past a saturated result.
+            let bases = WaveBases::default();
+            let completed = map_admitted(wave, workers, admission, |(ordinal, mut trial, hint)| {
+                let _intent = crate::ReadIntentScope::enter(intent);
+                let counters = self.counters.for_chunk(trial.target_id);
+                let result = if let Some((candidate, base)) =
+                    self.read_next_trial_base(&mut trial, containers, cache, &snapshot, &bases)
+                {
+                    if trial
+                        .run_base(candidate, base.as_slice(), counters, &self.read_gate, cache)
+                        .is_ok()
                     {
-                        ready.push((ordinal, trial, hint, candidate, base));
+                        PreparedChunkTrial::Trials(trial)
                     } else {
-                        let plan = trial.finish(self.counters.for_chunk(hint.chunk_id()));
+                        counters.errors.fetch_add(1, Ordering::Relaxed);
+                        PreparedChunkTrial::Ready(PersistentChunkPlan::NoCandidates)
+                    }
+                } else {
+                    PreparedChunkTrial::Ready(trial.finish(counters))
+                };
+                (ordinal, result, hint)
+            });
+            wave = Vec::new();
+            for (ordinal, result, hint) in completed {
+                match result {
+                    PreparedChunkTrial::Trials(trial) => wave.push((ordinal, trial, hint)),
+                    PreparedChunkTrial::Ready(plan) => {
                         let hint =
                             (!matches!(plan, PersistentChunkPlan::Dependent(_))).then_some(hint);
                         ordered[ordinal] = Some((plan, hint));
-                        if let Some(next) = trials.next() {
-                            pending.push_back(next);
-                        }
-                    }
-                }
-                // Only ready Base owners (at most eight) cross into CPU work.
-                drop(bases);
-                let completed = map_admitted(
-                    ready,
-                    workers,
-                    admission,
-                    |(ordinal, mut trial, hint, candidate, base)| {
-                        let counters = self.counters.for_chunk(trial.target_id);
-                        let result =
-                            trial.run_base(candidate, base.as_slice(), counters, &self.read_gate);
-                        if result.is_err() {
-                            counters.errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                        (ordinal, result.map(|()| trial), hint)
-                    },
-                );
-                wave = Vec::new();
-                for (ordinal, result, hint) in completed {
-                    match result {
-                        Ok(trial) => wave.push((ordinal, trial, hint)),
-                        Err(_) => {
-                            ordered[ordinal] =
-                                Some((PersistentChunkPlan::NoCandidates, Some(hint)));
-                        }
                     }
                 }
             }
@@ -419,7 +430,8 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
     /// after the corresponding independent Container and Exact Location.
     ///
     /// # Errors
-    /// Returns the same errors as `plan_chunk`, plus invalid fingerprint input.
+    /// Returns an error for an invalid target or similarity entry. Failed
+    /// Base trials fall back to an independent record.
     pub fn plan_chunk_for_publication<C: StorageIo>(
         &self,
         containers: &ContainerRepository<C>,
@@ -526,48 +538,6 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
         }
     }
 
-    /// Plans one candidate Chunk without repeated target hashing or encoding.
-    ///
-    /// Target identity and Base identity are reused from prior verified work;
-    /// the hot path does not repeat either BLAKE3 hash. Candidate I/O remains
-    /// bounded, and unusable or stale Exact locations are skipped.
-    ///
-    /// # Errors
-    ///
-    /// Returns candidate-index corruption, Base verification, allocation, or
-    /// codec failures. An ordinary miss or rejected Prefix is not an error.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the prepared durable Prefix loses the prehashed target
-    /// identity retained by its accepted trial.
-    pub fn plan_chunk<C: StorageIo>(
-        &self,
-        containers: &ContainerRepository<C>,
-        target_id: ChunkId,
-        target: &[u8],
-    ) -> Result<PersistentChunkPlan, PersistentReductionError> {
-        let fingerprint = timed_fingerprint(target, self.counters.for_chunk(target_id))
-            .map_err(|_| SimilarityIndexStoreError::InvalidTarget)?;
-        let counters = self.counters.for_chunk(target_id);
-        counters.queries.fetch_add(1, Ordering::Relaxed);
-        match self.plan_chunk_inner(
-            containers,
-            target_id,
-            target,
-            &fingerprint,
-            counters,
-            None,
-            &self.pin_batch(),
-        ) {
-            Ok(plan) => Ok(plan),
-            Err(error) => {
-                counters.errors.fetch_add(1, Ordering::Relaxed);
-                Err(error)
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn plan_chunk_inner<C: StorageIo>(
         &self,
@@ -587,9 +557,9 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
                     containers,
                     cache,
                     snapshot,
-                    &mut std::collections::BTreeMap::new(),
+                    &WaveBases::default(),
                 ) {
-                    trial.run_base(candidate, base.as_slice(), counters, &self.read_gate)?;
+                    trial.run_base(candidate, base.as_slice(), counters, &self.read_gate, cache)?;
                 }
                 Ok(trial.finish(counters))
             }
@@ -658,7 +628,7 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
             // Resident Bases cost no DATA read, so they are tried ahead of
             // colder candidates. The sort is stable: Sketch ranking stays
             // the order inside the resident and cold groups.
-            ranked.sort_by_key(|candidate| {
+            ranked.sort_by_cached_key(|candidate| {
                 !cache.peek_contains(candidate.chunk_id(), u64::from(candidate.logical_length()))
             });
         }
@@ -680,10 +650,7 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
         containers: &ContainerRepository<C>,
         cache: Option<&VerifiedReadCache>,
         snapshot: &ReductionBatchSnapshot<I>,
-        bases: &mut std::collections::BTreeMap<
-            (ChunkId, u32),
-            fastdup_format::VerifiedChunkPayload,
-        >,
+        bases: &WaveBases,
     ) -> Option<(
         SimilarityBaseCandidate,
         fastdup_format::VerifiedChunkPayload,
@@ -707,7 +674,9 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
             let started = std::time::Instant::now();
             let mut decision = None;
             let mut backend_reads = 0;
-            let base = bases.get(&key).cloned().or_else(|| {
+            let slot = bases.slot(key);
+            let mut shared = slot.lock().expect("ASSERT: Base slot lock poisoned");
+            let base = shared.clone().or_else(|| {
                 let read = containers.find_verified_independent_base_read_gated(
                     exact,
                     key.0,
@@ -746,7 +715,7 @@ impl<I: Clone + StorageIo> PersistentReductionIndex<I> {
                     .fetch_add(1, Ordering::Relaxed);
             }
             if let Some(base) = base {
-                bases.entry(key).or_insert_with(|| base.clone());
+                shared.get_or_insert_with(|| base.clone());
                 counters.base_read_bytes.fetch_add(
                     u64::try_from(base.len()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
@@ -773,6 +742,7 @@ impl ChunkTrial<'_> {
         base_bytes: &[u8],
         counters: &ReductionCounterStripe,
         read_gate: &CandidateReadGate,
+        cache: Option<&VerifiedReadCache>,
     ) -> Result<(), PersistentReductionError> {
         let started = std::time::Instant::now();
         let before_bytes = self
@@ -847,6 +817,7 @@ impl ChunkTrial<'_> {
                     .map_or(*maximum_encoded_payload_bytes, |(bytes, _)| {
                         (*maximum_encoded_payload_bytes).min(bytes.saturating_sub(1))
                     }),
+                cache.map(|cache| &cache.prefix_tables),
             )
             .map_err(|_| PersistentReductionError::PrefixCodec)?
             {
@@ -941,7 +912,7 @@ impl Drop for ReductionTimer<'_> {
         let ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let _ = self
             .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_add(ns))
             });
     }
@@ -1250,7 +1221,10 @@ mod tests {
         });
         assert_eq!(observed, [9]);
         assert_eq!(admission.available(), 10);
-        assert!(map_admitted(Vec::<()>::new(), total, &admission, |()| ()).is_empty());
+        assert_eq!(
+            map_admitted(Vec::<()>::new(), total, &admission, |()| ()),
+            [] as [(); 0]
+        );
 
         let held = admission.acquire(NonZeroUsize::new(8).unwrap());
         let outputs = map_admitted((0..32).collect(), total, &admission, |n| n * n);

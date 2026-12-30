@@ -1,7 +1,10 @@
+mod common;
+
+use common::test_root;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,16 +15,6 @@ use fastdup_format::{
 use fastdup_store::{
     ExactIndexRunRepository, ExactIndexStoreError, FsStorageIo, MaintenanceCancellation, StorageIo,
 };
-
-fn test_root(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!(
-            "exact-index-repository-{name}-{}",
-            std::process::id()
-        ))
-}
 
 fn entry(ordinal: u8) -> ExactIndexEntry {
     entry_with_crc(ordinal, 0xAB00_0000 + u32::from(ordinal))
@@ -130,9 +123,6 @@ impl StorageIo for PositionalStorage {
 #[test]
 fn activated_filesystem_run_matches_positional_lookup_and_holds_immutable_lease() {
     let root = test_root("mapped-active-run");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xD8; 32]).expect("profile identity is nonzero");
     let storage = FsStorageIo::open(&root).expect("open workspace-local Exact repository");
     let repository = ExactIndexRunRepository::new(storage.clone());
@@ -172,11 +162,8 @@ fn activated_filesystem_run_matches_positional_lookup_and_holds_immutable_lease(
 #[test]
 fn adapter_without_immutable_leases_keeps_bounded_positional_exact_reads() {
     let root = test_root("positional-active-run");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xD9; 32]).expect("profile identity is nonzero");
-    let storage = PositionalStorage::open(&root);
+    let storage = PositionalStorage::open(root.path());
     let repository = ExactIndexRunRepository::new(storage.clone());
     let expected = entry(9);
     let transition = repository
@@ -201,9 +188,6 @@ fn adapter_without_immutable_leases_keeps_bounded_positional_exact_reads() {
 #[test]
 fn immutable_exact_run_lease_is_released_only_after_the_final_active_reader() {
     let root = test_root("mapped-reader-lease-lifetime");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xDA; 32]).expect("profile identity is nonzero");
     let storage = FsStorageIo::open(&root).expect("open workspace-local Exact repository");
     let repository = ExactIndexRunRepository::new(storage.clone());
@@ -275,9 +259,6 @@ fn immutable_exact_run_lease_is_released_only_after_the_final_active_reader() {
 #[test]
 fn mapped_activation_and_positional_audit_both_reject_a_corrupt_exact_page() {
     let root = test_root("mapped-and-positional-corruption");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xDB; 32]).expect("profile identity is nonzero");
     let storage = FsStorageIo::open(&root).expect("open workspace-local Exact repository");
     let repository = ExactIndexRunRepository::new(storage.clone());
@@ -299,7 +280,7 @@ fn mapped_activation_and_positional_audit_both_reject_a_corrupt_exact_page() {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(root.join(run_name))
+        .open(root.path().join(run_name))
         .expect("open the unpublished-to-readers Run for fault injection");
     let offset = 8192 + 4_096_u64 + 128;
     let mut byte = [0_u8; 1];
@@ -322,9 +303,6 @@ fn mapped_activation_and_positional_audit_both_reject_a_corrupt_exact_page() {
 #[test]
 fn atomic_transition_activation_excludes_the_old_location_and_drains_its_pins() {
     let root = test_root("retiring-generation-drain");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE4; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local transition repository"),
@@ -371,9 +349,6 @@ fn atomic_transition_activation_excludes_the_old_location_and_drains_its_pins() 
 #[test]
 fn level_zero_append_rejects_resurrection_and_skipped_retirement_states() {
     let root = test_root("transition-state-machine");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE6; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local transition repository"),
@@ -411,9 +386,6 @@ fn level_zero_append_rejects_resurrection_and_skipped_retirement_states() {
 #[test]
 fn family_compaction_uses_family_precedence_and_opens_one_partition_at_a_time() {
     let root = test_root("compact-partitioned-input-family");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE5; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local compaction repository"),
@@ -465,9 +437,6 @@ fn compaction_fanin_is_bounded_by_families_not_physical_partitions() {
     const PARTITION_COUNT: u16 = 65;
 
     let root = test_root("compact-many-source-partitions");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE6; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local compaction repository"),
@@ -550,9 +519,6 @@ fn large_entry(ordinal: u32) -> ExactIndexEntry {
 #[test]
 fn published_run_reopens_for_bounded_lookup_and_complete_audit() {
     let root = test_root("lookup");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE1; 32]).expect("profile identity is nonzero");
     let run = ExactIndexRun::new(profile, 7, (0_u8..96).rev().map(entry).collect())
         .expect("worked run is canonicalizable");
@@ -578,7 +544,7 @@ fn published_run_reopens_for_bounded_lookup_and_complete_audit() {
         .lookup(ChunkId::from_bytes([0xFE; 32]), 16_384)
         .expect("negative lookup remains a nonauthoritative hint");
     assert!(missing.complete());
-    assert!(missing.candidates().is_empty());
+    assert_eq!(missing.candidates(), []);
     repository
         .audit(profile, 7)
         .expect("offline audit verifies every page and the complete run hash");
@@ -587,19 +553,15 @@ fn published_run_reopens_for_bounded_lookup_and_complete_audit() {
 #[test]
 fn compaction_is_order_independent_and_retains_one_newest_transition_per_location() {
     fn compact_in_order(
-        name: &str,
+        root: &Path,
         profile: ExactIndexProfileId,
         generations: &[u64],
     ) -> (
         fastdup_format::ExactIndexRunDescriptor,
         ExactIndexRunRepository<FsStorageIo>,
     ) {
-        let root = test_root(name);
-        if root.exists() {
-            std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-        }
         let repository = ExactIndexRunRepository::new(
-            FsStorageIo::open(&root).expect("open workspace-local compaction repository"),
+            FsStorageIo::open(root).expect("open workspace-local compaction repository"),
         );
         let mut references = Vec::new();
         for generation in generations {
@@ -623,9 +585,12 @@ fn compaction_is_order_independent_and_retains_one_newest_transition_per_locatio
     }
 
     let profile = ExactIndexProfileId::new([0xE2; 32]).expect("profile identity is nonzero");
-    let (forward, forward_repository) = compact_in_order("compact-forward", profile, &[1, 2, 3, 4]);
+    let forward_root = test_root("compact-forward");
+    let reverse_root = test_root("compact-reverse");
+    let (forward, forward_repository) =
+        compact_in_order(forward_root.path(), profile, &[1, 2, 3, 4]);
     let (reverse, _reverse_repository) =
-        compact_in_order("compact-reverse", profile, &[4, 3, 2, 1]);
+        compact_in_order(reverse_root.path(), profile, &[4, 3, 2, 1]);
     assert_eq!(
         forward.run_hash(),
         reverse.run_hash(),
@@ -652,9 +617,6 @@ fn compaction_is_order_independent_and_retains_one_newest_transition_per_locatio
 #[test]
 fn compaction_rejects_a_corrupt_source_without_publishing_output() {
     let root = test_root("compact-corrupt-source");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE3; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local compaction repository"),
@@ -680,7 +642,9 @@ fn compaction_rejects_a_corrupt_source_without_publishing_output() {
         use std::fmt::Write as _;
         write!(&mut encoded_profile, "{byte:02x}").expect("write to an owned String");
     }
-    let source_path = root.join(format!("{encoded_profile}.{:016x}.fdx", 1));
+    let source_path = root
+        .path()
+        .join(format!("{encoded_profile}.{:016x}.fdx", 1));
     let source = OpenOptions::new()
         .read(true)
         .write(true)
@@ -714,9 +678,6 @@ fn compaction_streams_more_than_the_legacy_262_144_entry_limit() {
     const TOTAL_COUNT: u32 = 262_145;
 
     let root = test_root("compact-above-legacy-entry-limit");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE4; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local compaction repository"),
@@ -772,9 +733,6 @@ fn compaction_streams_more_than_the_legacy_262_144_entry_limit() {
 #[test]
 fn generation_drain_stop_is_distinct_from_integrity_failure() {
     let root = test_root("retiring-generation-cancel");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xE5; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local transition repository"),
@@ -811,7 +769,7 @@ fn generation_drain_stop_is_distinct_from_integrity_failure() {
 #[test]
 fn retirement_yields_between_run_set_reads_and_releases_the_publisher_lock() {
     let root = test_root("retirement-per-object-cancel");
-    let mut storage = PositionalStorage::open(&root);
+    let mut storage = PositionalStorage::open(root.path());
     let profile = ExactIndexProfileId::new([0xEC; 32]).unwrap();
     let repository = ExactIndexRunRepository::new(storage.clone());
     for ordinal in 1..=8 {
@@ -849,7 +807,7 @@ fn retirement_yields_between_run_set_reads_and_releases_the_publisher_lock() {
 #[test]
 fn cancelled_partial_exact_sweep_syncs_unlinks_and_can_resume() {
     let root = test_root("retirement-partial-cancel");
-    let mut storage = PositionalStorage::open(&root);
+    let mut storage = PositionalStorage::open(root.path());
     let profile = ExactIndexProfileId::new([0xED; 32]).unwrap();
     let repository = ExactIndexRunRepository::new(storage.clone());
     repository
@@ -885,9 +843,6 @@ fn cancelled_partial_exact_sweep_syncs_unlinks_and_can_resume() {
 #[test]
 fn retirement_cancellation_stops_before_any_exact_unlink() {
     let root = test_root("retirement-cancel");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xEB; 32]).expect("profile identity is nonzero");
     let storage = FsStorageIo::open(&root).expect("open workspace-local Exact repository");
     let repository = ExactIndexRunRepository::new(storage.clone());
@@ -938,9 +893,6 @@ fn retirement_cancellation_stops_before_any_exact_unlink() {
 #[test]
 fn retirement_reclaims_out_of_window_runs_and_a_new_owner_still_recovers() {
     let root = test_root("retirement-window");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0xEA; 32]).expect("profile identity is nonzero");
     let storage = FsStorageIo::open(&root).expect("open workspace-local Exact repository");
     let repository = ExactIndexRunRepository::new(storage.clone());

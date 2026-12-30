@@ -81,25 +81,18 @@ impl<'a, I: StorageIo> ExactActivationLog<'a, I> {
         snapshot.bytes.extend_from_slice(&encoded_record);
         snapshot.records.push(record);
         let target_name = SLOT_NAMES[snapshot.active_slot];
-        if rotating {
+        let start = if rotating {
             self.storage.set_len(target_name, 0)?;
-            self.storage.write_at(
-                target_name,
-                0,
-                &snapshot.bytes[..EXACT_INDEX_ACTIVATION_RECORD_BYTES],
-            )?;
-            self.storage.write_at(
-                target_name,
-                u64::try_from(EXACT_INDEX_ACTIVATION_RECORD_BYTES)
-                    .expect("ASSERT: activation record byte count fits u64"),
-                &encoded_record,
-            )?;
+            0
         } else {
-            let offset =
-                u64::try_from(append_offset).map_err(|_| ExactActivationLogError::SlotTooLarge)?;
-            self.storage
-                .write_at(target_name, offset, &encoded_record)?;
-        }
+            append_offset
+        };
+        // One contiguous write covers both records when rotating.
+        self.storage.write_at(
+            target_name,
+            u64::try_from(start).map_err(|_| ExactActivationLogError::SlotTooLarge)?,
+            &snapshot.bytes[start..],
+        )?;
         self.storage.set_len(
             target_name,
             u64::try_from(snapshot.bytes.len())
@@ -154,18 +147,12 @@ impl<'a, I: StorageIo> ExactActivationLog<'a, I> {
             .try_reserve_exact(SLOT_NAMES.len())
             .map_err(|_| ExactActivationLogError::OutOfMemory)?;
         for (slot, name) in SLOT_NAMES.into_iter().enumerate() {
-            let length = match self.storage.object_len(name) {
-                Ok(length) => length,
+            let bytes = match self.storage.read_bounded(name, maximum_slot_bytes()) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(ExactActivationLogError::SlotTooLarge),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if length > maximum_slot_bytes() {
-                return Err(ExactActivationLogError::SlotTooLarge);
-            }
-            let bytes = self.storage.read(name)?;
-            if u64::try_from(bytes.len()) != Ok(length) {
-                return Err(ExactActivationLogError::PublishVerificationMismatch);
-            }
             slots.push(decode_slot(slot, bytes)?);
         }
         select_current(slots)
@@ -187,18 +174,12 @@ impl<'a, I: StorageIo> ExactActivationLog<'a, I> {
             .try_reserve_exact(MAX_SLOT_RECORDS * SLOT_NAMES.len())
             .map_err(|_| ExactActivationLogError::OutOfMemory)?;
         for (slot, name) in SLOT_NAMES.into_iter().enumerate() {
-            let length = match self.storage.object_len(name) {
-                Ok(length) => length,
+            let bytes = match self.storage.read_bounded(name, maximum_slot_bytes()) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(ExactActivationLogError::SlotTooLarge),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if length > maximum_slot_bytes() {
-                return Err(ExactActivationLogError::SlotTooLarge);
-            }
-            let bytes = self.storage.read(name)?;
-            if u64::try_from(bytes.len()) != Ok(length) {
-                return Err(ExactActivationLogError::PublishVerificationMismatch);
-            }
             records.extend(decode_slot(slot, bytes)?.records);
         }
         Ok(records)

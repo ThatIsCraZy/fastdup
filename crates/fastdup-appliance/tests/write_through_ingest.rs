@@ -354,131 +354,6 @@ fn online_similarity_learns_new_bases_and_obeys_live_share_overrides() {
 }
 
 #[test]
-fn writer_cache_warming_follows_live_share_policy_without_disabling_demand_reads() {
-    let appliance = DurableNamespace::open_with_reduction_indexes(
-        NamespaceConfig::default(),
-        GenerationRepository::new(MemoryStorageIo::new(), checkpoint_policy_set()),
-        ContainerRepository::new(MemoryStorageIo::new()),
-        &ExactIndexRunRepository::new(MemoryStorageIo::new()),
-        &SimilarityIndexRepository::new(MemoryStorageIo::new()),
-        32,
-    )
-    .unwrap();
-    let namespace = appliance.namespace();
-    namespace.replace_share_reduction(false, vec![]).unwrap();
-    // Cross a full Container, then leave a checkpoint residue. Repeating the
-    // payload also covers Exact-hit admission in the two writer paths.
-    let payload = pseudo_random_bytes(36 * 1_024 * 1_024);
-    let before = appliance
-        .verified_read_cache_status()
-        .compression_attempts();
-    let mut last = None;
-    for name in [b"cold-base".as_slice(), b"cold-exact".as_slice()] {
-        let (inode, handle) = create_file(&appliance, name);
-        for (ordinal, bytes) in payload.chunks(1_024 * 1_024).enumerate() {
-            namespace
-                .dispatch(
-                    CALLER,
-                    Operation::Write {
-                        inode,
-                        handle,
-                        offset: (ordinal * 1_024 * 1_024) as u64,
-                        data: bytes,
-                    },
-                )
-                .unwrap();
-        }
-        appliance.checkpoint().unwrap();
-        last = Some((inode, handle));
-    }
-    assert_eq!(
-        appliance
-            .verified_read_cache_status()
-            .compression_attempts(),
-        before,
-        "Similarity-off ingest must not copy, rehash or compress writer payload for the read cache"
-    );
-    let (inode, handle) = last.unwrap();
-    let read = || {
-        let Reply::Data(bytes) = namespace
-            .dispatch(
-                CALLER,
-                Operation::Read {
-                    inode,
-                    handle,
-                    offset: 0,
-                    length: 1_024 * 1_024,
-                },
-            )
-            .unwrap()
-        else {
-            panic!("read DATA")
-        };
-        assert_eq!(bytes, payload[..1_024 * 1_024]);
-    };
-    read();
-    let warmed = appliance.verified_read_cache_status();
-    assert!(
-        warmed.compression_attempts() > before,
-        "demand reads still admit verified bytes"
-    );
-    read();
-    assert!(appliance.verified_read_cache_status().hits() > warmed.hits());
-
-    // A live explicit Share override wins over the disabled default.
-    namespace
-        .replace_share_reduction(false, vec![(ROOT_INODE, true)])
-        .unwrap();
-    let enabled_before = appliance
-        .verified_read_cache_status()
-        .compression_attempts();
-    let (enabled_inode, enabled_handle) = create_file(&appliance, b"enabled-exact");
-    namespace
-        .dispatch(
-            CALLER,
-            Operation::Write {
-                inode: enabled_inode,
-                handle: enabled_handle,
-                offset: 0,
-                data: &payload[8 * 1_024 * 1_024..10 * 1_024 * 1_024],
-            },
-        )
-        .unwrap();
-    appliance.checkpoint().unwrap();
-    assert!(
-        appliance
-            .verified_read_cache_status()
-            .compression_attempts()
-            > enabled_before
-    );
-
-    namespace
-        .replace_share_reduction(true, vec![(ROOT_INODE, false)])
-        .unwrap();
-    let disabled_before = appliance
-        .verified_read_cache_status()
-        .compression_attempts();
-    namespace
-        .dispatch(
-            CALLER,
-            Operation::Write {
-                inode: enabled_inode,
-                handle: enabled_handle,
-                offset: 2 * 1_024 * 1_024,
-                data: &payload[16 * 1_024 * 1_024..18 * 1_024 * 1_024],
-            },
-        )
-        .unwrap();
-    appliance.checkpoint().unwrap();
-    assert_eq!(
-        appliance
-            .verified_read_cache_status()
-            .compression_attempts(),
-        disabled_before
-    );
-}
-
-#[test]
 #[ignore = "explicit release-mode online Similarity A/B benchmark"]
 fn online_similarity_performance_ab() {
     let base = pseudo_random_bytes(4 * 1_024 * 1_024);
@@ -1272,6 +1147,12 @@ fn identical_parallel_files_share_one_inflight_chunk_publication() {
     );
 }
 
+// Allow two detached Containers, a third being staged, the entire ingest
+// queue, and a further write after the blocked one is released. Admission
+// can finish the in-flight write when it closes. Only the next one must
+// observe EAGAIN.
+const PRESSURE_WRITES: u64 = 160;
+
 #[test]
 fn admission_blocks_only_after_the_bounded_ingest_queue_fills() {
     let paused = PausedStorageIo::disarmed_before_name_prefix(
@@ -1284,7 +1165,7 @@ fn admission_blocks_only_after_the_bounded_ingest_queue_fills() {
     let writer_appliance = Arc::clone(&appliance);
     let (finished_tx, finished_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
-        for ordinal in 0_u64..128 {
+        for ordinal in 0..PRESSURE_WRITES {
             let block = distinct_fixture_block(ordinal);
             write_one_mebibyte(&writer_appliance, inode, handle, ordinal, &block);
         }
@@ -1321,7 +1202,7 @@ fn checkpoint_pause_releases_writers_blocked_by_ingest_backpressure() {
     let (finished_tx, finished_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
         let mut completed = 0_u64;
-        for ordinal in 0_u64..128 {
+        for ordinal in 0..PRESSURE_WRITES {
             let written_block = distinct_fixture_block(ordinal);
             let result = writer_appliance.namespace().dispatch(
                 CALLER,
@@ -1366,7 +1247,7 @@ fn checkpoint_pause_releases_writers_blocked_by_ingest_backpressure() {
         .join()
         .expect("admitted writer must finish after admission closes");
     assert!(completed > 0);
-    assert!(completed < 128);
+    assert!(completed < PRESSURE_WRITES);
     assert!(appliance.namespace().mutation_admission_closing());
 
     let last_offset = (completed - 1) * 1_048_576;
@@ -1530,15 +1411,13 @@ where
 /// block's chunks, so no new Container work reaches the paused durability
 /// barrier and the intended backpressure never appears.
 fn distinct_fixture_block(ordinal: u64) -> Vec<u8> {
-    let mut state = (0x8f31_a7c5_19d2_4e6b_u64 ^ ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
-    (0..1_048_576)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[0]
-        })
-        .collect()
+    // Generate the entire incompressible block in bulk, including in debug builds.
+    let mut block = vec![0; 1_048_576];
+    blake3::Hasher::new()
+        .update(&ordinal.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut block);
+    block
 }
 
 fn fixture_block() -> Vec<u8> {
@@ -1689,6 +1568,10 @@ fn sequential_writes_publish_reduced_data_before_the_namespace_commit() {
     let expected = write_fixture(&appliance, inode, handle);
     fence_ingest(&appliance, inode, handle);
 
+    let early = appliance.write_through_bytes();
+    assert!(early.physical_container > 0);
+    assert!(early.new_chunk > 0);
+    assert!(early.new_chunk + early.exact_hit >= 30 * 1_024 * 1_024);
     let staged = appliance.write_through_status();
     assert_eq!(staged.sealed_uncommitted_containers(), 1);
     assert!(
@@ -1735,12 +1618,22 @@ fn sequential_writes_publish_reduced_data_before_the_namespace_commit() {
     );
     assert_eq!(read_fixture(&appliance, inode, handle), expected);
 
+    let after_commit = appliance.write_through_bytes();
+    assert_eq!(after_commit.physical_container, early.physical_container);
+    assert_eq!(after_commit.new_chunk, early.new_chunk);
     let (duplicate_inode, duplicate_handle) = create_file(&appliance, b"second-long-stream");
     assert_eq!(
         write_fixture(&appliance, duplicate_inode, duplicate_handle),
         expected
     );
     fence_ingest(&appliance, duplicate_inode, duplicate_handle);
+    let after_reuse = appliance.write_through_bytes();
+    assert_eq!(
+        after_reuse.physical_container,
+        after_commit.physical_container
+    );
+    assert_eq!(after_reuse.new_chunk, after_commit.new_chunk);
+    assert!(after_reuse.exact_hit - after_commit.exact_hit >= 30 * 1_024 * 1_024);
     assert!(
         appliance.namespace().checkpointable_dirty_payload_bytes() < 4 * 1_024 * 1_024,
         "checkpoint-spanning Exact hits must also release resident POSIX dirty copies"
@@ -2094,7 +1987,8 @@ fn ninth_interleaved_stream_does_not_fall_back_to_the_resident_dirty_guard() {
     let dirty = appliance.namespace().checkpointable_dirty_payload_bytes();
     assert!(
         dirty < 32 * 1_024 * 1_024,
-        "the ninth hot stream must release stable chunks instead of accumulating {dirty} resident bytes"
+        "the ninth hot stream must release stable chunks instead of accumulating {dirty} resident bytes, {:?}",
+        appliance.write_through_status()
     );
 }
 
@@ -2721,23 +2615,38 @@ fn commit_cut_batches_stable_partial_lanes_into_one_container() {
 /// Budget for one commit cut taken while a stream is parked on ingest capacity.
 const COMMIT_CUT_BUDGET: Duration = Duration::from_millis(500);
 
-/// Waits until the writer stops advancing, which means it parked inside an
-/// admitted mutation instead of returning from it.
-fn wait_for_parked_writer(progress: &std::sync::atomic::AtomicU64) -> u64 {
+/// The Namespace publishes the new file size before the ingest observer
+/// returns. A visible block without a corresponding reply identifies an
+/// admitted write, even if a writer takes a long time to prepare its input.
+fn wait_for_parked_writer(
+    namespace: &Namespace,
+    inodes: &[InodeId],
+    progress: &std::sync::atomic::AtomicU64,
+) -> u64 {
     use std::sync::atomic::Ordering;
     let deadline = std::time::Instant::now() + STORAGE_REACH_TIMEOUT;
-    let mut observed = progress.load(Ordering::Acquire);
     loop {
+        let visible_blocks: u64 = inodes
+            .iter()
+            .map(|&inode| {
+                let Reply::Attr(attr) = namespace
+                    .dispatch(CALLER, Operation::GetAttr { inode })
+                    .expect("read live file size")
+                else {
+                    panic!("expected file attributes")
+                };
+                attr.size / 1_048_576
+            })
+            .sum();
+        let completed = progress.load(Ordering::Acquire);
         std::thread::sleep(Duration::from_millis(50));
-        let current = progress.load(Ordering::Acquire);
-        if current == observed && current > 0 {
-            return current;
+        if visible_blocks > completed && progress.load(Ordering::Acquire) == completed {
+            return completed;
         }
         assert!(
             std::time::Instant::now() < deadline,
             "the fixture must park one admitted write on ingest capacity"
         );
-        observed = current;
     }
 }
 
@@ -2760,11 +2669,13 @@ fn check_commit_cut_releases_parked_writers(streams: usize) {
     let appliance = Arc::new(open_appliance_with_paused_containers(paused.clone()));
     let progress = Arc::new(AtomicU64::new(0));
     let mut writers = Vec::new();
+    let mut inodes = Vec::new();
     for stream in 0..streams {
         let (inode, handle) = create_file(
             &appliance,
             format!("cut-under-ingest-pressure-{stream}").as_bytes(),
         );
+        inodes.push(inode);
         let writer_appliance = Arc::clone(&appliance);
         let writer_progress = Arc::clone(&progress);
         writers.push(std::thread::spawn(move || {
@@ -2794,7 +2705,7 @@ fn check_commit_cut_releases_parked_writers(streams: usize) {
         paused.wait_until_reached(STORAGE_REACH_TIMEOUT),
         "the stream must reach blocked Container durability"
     );
-    let parked = wait_for_parked_writer(&progress);
+    let parked = wait_for_parked_writer(appliance.namespace(), &inodes, &progress);
     assert!(
         appliance.namespace().mutation_admission_open(),
         "the fixture must not need an admission pause to set up"

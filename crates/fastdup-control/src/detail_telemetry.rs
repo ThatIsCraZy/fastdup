@@ -46,6 +46,8 @@ pub struct RuntimeDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cache_compression: Option<ReadCacheCompression>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_through: Option<WriteThroughTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_window: Option<CacheWindowTelemetry>,
     pub cache_budget: Option<CacheBudgetTelemetry>,
     pub scrub: Option<ScrubTelemetry>,
@@ -142,6 +144,18 @@ pub struct AllocatorMemoryTelemetry {
     pub last_trim_micros: u64,
 }
 
+/// Pre-checkpoint contributions already included in the frontend totals.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteThroughTelemetry {
+    #[serde(rename = "exactHitBytes")]
+    pub exact_hit: u64,
+    #[serde(rename = "newChunkBytes")]
+    pub new_chunk: u64,
+    #[serde(rename = "physicalContainerBytes")]
+    pub physical_container: u64,
+}
+
 /// Gauges at the sample time and codec counters since this runtime started.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +173,17 @@ pub struct ReadCacheCompression {
     pub demotions: u64,
     pub failures: u64,
     pub bypasses: u64,
+    /// Uncached logical bytes excluded by the speculative writer share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_warming_skipped_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_table_hits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_table_admissions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_table_rejections: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_table_resident_bytes: Option<u64>,
     pub working_bytes: u64,
     pub peak_working_bytes: u64,
     pub max_working_bytes: u64,
@@ -372,6 +397,69 @@ pub(crate) fn parse_details(frontend: &serde_json::Value) -> DetailTelemetry {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrubTelemetry {
+    pub state: String,
+    pub total_containers: u64,
+    pub verified_containers: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_containers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newly_verified_containers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_containers: Option<u64>,
+    pub verified_bytes: u64,
+    pub read_bytes: u64,
+    pub current_container: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheWindowTelemetry {
+    pub seconds: u64,
+    pub pools: Vec<CacheWindowCounters>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheWindowCounters {
+    pub id: String,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+/// Bounded runtime observations, stored unchanged with each historical sample.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineTelemetry {
+    pub operations: Vec<PipelineOperation>,
+    pub admission: AdmissionTelemetry,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineOperation {
+    pub id: String,
+    pub active: u64,
+    pub completed: u64,
+    pub total_ms: f64,
+    pub maximum_ms: f64,
+    pub busy_ms: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionTelemetry {
+    pub open: bool,
+    pub reason: Option<String>,
+    pub closures: u64,
+    pub closed_ms: f64,
+    pub current_closed_ms: f64,
+    pub maximum_closed_ms: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,7 +508,7 @@ mod tests {
         frontend["details"]["metadataReads"] = serde_json::json!({"intervalSeconds":2.0,"rows":[{
             "reason":"indexAudit","object":"exactIndex","mode":"mmap",
             "operations":2,"requestedBytes":8192,"returnedBytes":8192,"errors":0,
-            "elapsedMicros":0,"maxMicros":0,"inFlight":0,"operationsPerSecond":1.0,"requestedMbps":0.004096
+            "elapsedMicros":0,"maxMicros":0,"inFlight":0,"operationsPerSecond":1.0,"requestedMbps":0.004_096
         }]});
         let saved = serde_json::to_value(parse_details(&frontend)).unwrap();
         assert_eq!(
@@ -448,7 +536,7 @@ mod tests {
                 .is_none()
         );
         frontend["details"]["codecBuffers"] = serde_json::json!({
-            "retainedBytes":262144,"activeBytes":65536,"peakActiveBytes":524288,
+            "retainedBytes":262_144,"activeBytes":65536,"peakActiveBytes":524_288,
             "hits":1999,"misses":1,"evictions":0
         });
         let saved = serde_json::to_value(parse_details(&frontend)).unwrap();
@@ -559,16 +647,41 @@ mod tests {
         assert_eq!(latency.write.operations, 0);
         assert!(details.runtime.is_none());
     }
-    #[test]
-    fn shared_cache_budget_survives_runtime_parse_and_history_serialization() {
-        let mut frontend = serde_json::json!({"details":{
+    fn sample_frontend() -> serde_json::Value {
+        serde_json::json!({"details":{
             "scrub":{"state":"failed","totalContainers":12,"verifiedContainers":3,"verifiedBytes":1000,"readBytes":1100,"currentContainer":"abc","error":"checksum mismatch"},
             "runtimeId":"test", "ioUring":{"ringEntries":64,"inflightBytes":0,"maxInflightBytes":1,"peakInflightBytes":0,"submitted":0,"completed":0},
             "caches":[], "reduction":{"enabled":true,"queries":0,"candidates":0,"acceptedPrefixes":0,"acceptedSparseXor":0,"savedPayloadBytes":0,"fallbacks":0,"errors":0},
             "cacheBudget":{"maximumMemoryUsedBasisPoints":9200,"effectiveLimitBytes":1000,"availableBytes":80,"budgetBytes":900,"pools":[
                 {"id":"verifiedRead","fallbackTier":"data","residentBytes":600,"targetBytes":400,"leasedBytes":600,"hits":9,"misses":1,"evictions":2}
             ]}
-        }});
+        }})
+    }
+
+    #[test]
+    fn write_through_contributions_round_trip_and_are_optional_in_older_samples() {
+        let mut frontend = sample_frontend();
+        assert!(
+            parse_details(&frontend)
+                .runtime
+                .as_ref()
+                .unwrap()
+                .write_through
+                .is_none()
+        );
+        frontend["details"]["writeThrough"] = serde_json::json!({
+            "exactHitBytes":4096,"newChunkBytes":8192,"physicalContainerBytes":12288
+        });
+        let roundtrip = serde_json::to_value(parse_details(&frontend)).unwrap();
+        assert_eq!(
+            roundtrip["runtime"]["writeThrough"],
+            frontend["details"]["writeThrough"]
+        );
+    }
+
+    #[test]
+    fn shared_cache_budget_survives_runtime_parse_and_history_serialization() {
+        let mut frontend = sample_frontend();
         let details = parse_details(&frontend);
         let budget = details
             .runtime
@@ -601,9 +714,9 @@ mod tests {
         );
         frontend["details"]["readCacheCompression"] = serde_json::json!({
             "decodedResidentBytes":1000,"compressedResidentBytes":2000,"compressedLogicalBytes":8000,
-            "attempts":10,"admissions":8,"compressionNanos":1000000,"hits":20,"decompressions":10,
-            "decompressionNanos":500000,"promotions":2,"demotions":1,"failures":0,"bypasses":2,
-            "workingBytes":0,"peakWorkingBytes":100000,"maxWorkingBytes":200000
+            "attempts":10,"admissions":8,"compressionNanos":1_000_000,"hits":20,"decompressions":10,
+            "decompressionNanos":500_000,"promotions":2,"demotions":1,"failures":0,"bypasses":2,
+            "workingBytes":0,"peakWorkingBytes":100_000,"maxWorkingBytes":200_000
         });
         assert!(details.runtime.as_ref().unwrap().allocator_memory.is_none());
         frontend["details"]["allocatorMemory"] = serde_json::json!({
@@ -659,67 +772,4 @@ mod tests {
             "old runtime samples remain readable"
         );
     }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScrubTelemetry {
-    pub state: String,
-    pub total_containers: u64,
-    pub verified_containers: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resumed_containers: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub newly_verified_containers: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_containers: Option<u64>,
-    pub verified_bytes: u64,
-    pub read_bytes: u64,
-    pub current_container: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheWindowTelemetry {
-    pub seconds: u64,
-    pub pools: Vec<CacheWindowCounters>,
-}
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CacheWindowCounters {
-    pub id: String,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-}
-
-/// Bounded runtime observations, stored unchanged with each historical sample.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PipelineTelemetry {
-    pub operations: Vec<PipelineOperation>,
-    pub admission: AdmissionTelemetry,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PipelineOperation {
-    pub id: String,
-    pub active: u64,
-    pub completed: u64,
-    pub total_ms: f64,
-    pub maximum_ms: f64,
-    pub busy_ms: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdmissionTelemetry {
-    pub open: bool,
-    pub reason: Option<String>,
-    pub closures: u64,
-    pub closed_ms: f64,
-    pub current_closed_ms: f64,
-    pub maximum_closed_ms: f64,
 }

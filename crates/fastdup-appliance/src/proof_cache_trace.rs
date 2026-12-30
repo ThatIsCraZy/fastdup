@@ -29,16 +29,6 @@ impl ProofKey {
             logical_length,
         }
     }
-
-    #[must_use]
-    pub const fn chunk_id(self) -> ChunkId {
-        self.chunk_id
-    }
-
-    #[must_use]
-    pub const fn logical_length(self) -> u32 {
-        self.logical_length
-    }
 }
 
 /// One payload-free event observed at the online proof-cache seam.
@@ -325,7 +315,6 @@ pub enum ProofCachePolicy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProofCacheReplayReport {
-    policy: ProofCachePolicy,
     byte_budget: u64,
     capacity: usize,
     lookups: u64,
@@ -340,10 +329,6 @@ pub struct ProofCacheReplayReport {
 }
 
 impl ProofCacheReplayReport {
-    #[must_use]
-    pub const fn policy(self) -> ProofCachePolicy {
-        self.policy
-    }
     #[must_use]
     pub const fn byte_budget(self) -> u64 {
         self.byte_budget
@@ -416,7 +401,6 @@ pub fn replay_proof_cache_trace(
         ProofCachePolicy::Sieve => Box::new(Sieve::new(capacity)),
     };
     let mut report = ProofCacheReplayReport {
-        policy,
         byte_budget,
         capacity,
         lookups: 0,
@@ -809,7 +793,6 @@ pub enum ProofCacheReplayError {
     ArithmeticOverflow,
     BudgetTooSmall,
     ConflictingVerificationSpan,
-    EvictionStepLimit,
     InvalidEvent,
     InvalidPolicyState,
     InvalidTraceBounds,

@@ -1,7 +1,7 @@
 use fastdup_format::{
     MANIFEST_HEADER_BYTES, MAX_METADATA_OBJECT_BYTES, ManifestChildRange, ManifestExtent,
     ManifestInnerNode, ManifestInnerNodeError, ManifestLayout, ManifestLeaf, MetadataFormatError,
-    MetadataObjectId, MetadataObjectKind, metadata_object_kind,
+    MetadataObjectId, MetadataObjectKind, VerifiedMetadataObject,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -145,8 +145,8 @@ pub(crate) fn encode_manifest_tree(
                     .checked_add(child.logical_length)
                     .ok_or(ManifestTreeError::ArithmeticOverflow)?;
             }
-            let encoded = ManifestInnerNode::new(offset, level, child_ranges)?.encode()?;
-            let object_id = MetadataObjectId::from_encoded(&encoded)?;
+            let (encoded, object_id) =
+                ManifestInnerNode::new(offset, level, child_ranges)?.encode_with_id()?;
             remember_object(object_id, encoded, &mut objects, &mut seen)?;
             parents.push(NodeRef {
                 logical_length: offset,
@@ -759,8 +759,7 @@ where
             let extents = slice_extents(leaf.extents(), 0..retained_length)?;
             let truncated = ManifestLeaf::new(retained_length, extents)?;
             let allocated_bytes = manifest_allocated_bytes(truncated.extents())?;
-            let encoded = truncated.encode()?;
-            let object_id = MetadataObjectId::from_encoded(&encoded)?;
+            let (encoded, object_id) = truncated.encode_with_id()?;
             remember_object(object_id, encoded, objects, seen)?;
             Ok(NodeRef {
                 logical_length: retained_length,
@@ -980,8 +979,8 @@ fn encode_parent_forest(
                 .checked_add(child.logical_length)
                 .ok_or(ManifestTreeError::ArithmeticOverflow)?;
         }
-        let encoded = ManifestInnerNode::new(logical_offset, level, ranges)?.encode()?;
-        let object_id = MetadataObjectId::from_encoded(&encoded)?;
+        let (encoded, object_id) =
+            ManifestInnerNode::new(logical_offset, level, ranges)?.encode_with_id()?;
         remember_object(object_id, encoded, objects, seen)?;
         parents.push(NodeRef {
             logical_length: logical_offset,
@@ -1052,8 +1051,7 @@ where
             )?;
             let rewritten_leaf = ManifestLeaf::new(leaf.file_length(), extents)?;
             let allocated_bytes = manifest_allocated_bytes(rewritten_leaf.extents())?;
-            let encoded = rewritten_leaf.encode()?;
-            let object_id = MetadataObjectId::from_encoded(&encoded)?;
+            let (encoded, object_id) = rewritten_leaf.encode_with_id()?;
             remember_object(object_id, encoded, objects, seen)?;
             Ok(NodeRef {
                 logical_length: leaf.file_length(),
@@ -1128,8 +1126,7 @@ where
             let allocated_bytes = rewritten_node
                 .allocated_bytes()?
                 .ok_or(ManifestTreeError::MissingSubtreeAllocation)?;
-            let encoded = rewritten_node.encode()?;
-            let object_id = MetadataObjectId::from_encoded(&encoded)?;
+            let (encoded, object_id) = rewritten_node.encode_with_id()?;
             remember_object(object_id, encoded, objects, seen)?;
             Ok(NodeRef {
                 logical_length: node.file_length(),
@@ -1235,8 +1232,7 @@ fn encode_leaves(
     seen: &mut BTreeSet<MetadataObjectId>,
 ) -> Result<Vec<NodeRef>, ManifestTreeError> {
     if extents.is_empty() {
-        let encoded = ManifestLeaf::new(0, Vec::new())?.encode()?;
-        let object_id = MetadataObjectId::from_encoded(&encoded)?;
+        let (encoded, object_id) = ManifestLeaf::new(0, Vec::new())?.encode_with_id()?;
         remember_object(object_id, encoded, objects, seen)?;
         return Ok(vec![NodeRef {
             logical_length: 0,
@@ -1298,8 +1294,7 @@ fn push_leaf(
     copied.extend_from_slice(extents);
     let leaf = ManifestLeaf::new(logical_length, copied)?;
     let allocated_bytes = manifest_allocated_bytes(leaf.extents())?;
-    let encoded = leaf.encode()?;
-    let object_id = MetadataObjectId::from_encoded(&encoded)?;
+    let (encoded, object_id) = leaf.encode_with_id()?;
     remember_object(object_id, encoded, objects, seen)?;
     leaves.push(NodeRef {
         logical_length,
@@ -1351,13 +1346,11 @@ where
         if visited_nodes > MAX_FLATTENED_NODES {
             return Err(ManifestTreeError::TreeTooLarge);
         }
-        let encoded = read(object_id)?;
-        match metadata_object_kind(&encoded)? {
-            MetadataObjectKind::ManifestLeaf => {
+        match decode_manifest_node(object_id, &mut read)? {
+            DecodedManifestNode::Leaf(leaf) => {
                 if expected_level.is_some_and(|level| level != 0) {
                     return Err(ManifestTreeError::InvalidTree);
                 }
-                let leaf = ManifestLeaf::decode(&encoded)?;
                 let leaf_allocated = manifest_allocated_bytes(leaf.extents())?;
                 if expected_length.is_some_and(|length| length != leaf.file_length())
                     || expected_allocated.is_some_and(|allocated| allocated != leaf_allocated)
@@ -1377,8 +1370,7 @@ where
                     .map_err(|_| ManifestTreeError::OutOfMemory)?;
                 extents.extend_from_slice(leaf.extents());
             }
-            MetadataObjectKind::ManifestInnerNode => {
-                let node = ManifestInnerNode::decode(&encoded)?;
+            DecodedManifestNode::Inner(node) => {
                 let node_allocated = node.allocated_bytes()?;
                 if expected_length.is_some_and(|length| length != node.file_length())
                     || expected_level.is_some_and(|level| level != node.level())
@@ -1403,10 +1395,6 @@ where
                     ));
                 }
             }
-            MetadataObjectKind::NamespaceRoot
-            | MetadataObjectKind::NamespaceShard
-            | MetadataObjectKind::ExactIndexRunSet
-            | MetadataObjectKind::Unknown(_) => return Err(ManifestTreeError::InvalidTree),
         }
     }
     ManifestLeaf::new(root_length.ok_or(ManifestTreeError::InvalidTree)?, extents)
@@ -1885,13 +1873,23 @@ pub(crate) fn decode_manifest_node<F>(
 where
     F: FnMut(MetadataObjectId) -> Result<Arc<Vec<u8>>, ManifestTreeError>,
 {
-    let encoded = read(object_id)?;
-    match metadata_object_kind(&encoded)? {
-        MetadataObjectKind::ManifestLeaf => {
-            Ok(DecodedManifestNode::Leaf(ManifestLeaf::decode(&encoded)?))
-        }
+    decode_manifest_image(object_id, &read(object_id)?)
+}
+
+pub(crate) fn decode_manifest_image(
+    object_id: MetadataObjectId,
+    encoded: &[u8],
+) -> Result<DecodedManifestNode, ManifestTreeError> {
+    let verified = VerifiedMetadataObject::decode(encoded)?;
+    if verified.id() != object_id {
+        return Err(ManifestTreeError::IdentityMismatch(object_id));
+    }
+    match verified.kind() {
+        MetadataObjectKind::ManifestLeaf => Ok(DecodedManifestNode::Leaf(
+            ManifestLeaf::decode_verified(verified)?,
+        )),
         MetadataObjectKind::ManifestInnerNode => Ok(DecodedManifestNode::Inner(
-            ManifestInnerNode::decode(&encoded)?,
+            ManifestInnerNode::decode_verified(verified)?,
         )),
         MetadataObjectKind::NamespaceRoot
         | MetadataObjectKind::NamespaceShard

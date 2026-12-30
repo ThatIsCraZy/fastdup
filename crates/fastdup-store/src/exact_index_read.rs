@@ -71,20 +71,19 @@ impl ImmutableExactIndexRun {
     ) -> Result<Self, ExactIndexStoreError> {
         let _read_reason = crate::MetadataReadScope::enter(crate::MetadataReadReason::IndexAudit);
         let independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
-        let metadata = lease.file().metadata()?;
+        let batch = lease.independent_read_batch()?;
         let expected_length = u64::try_from(expected.file_length())
             .map_err(|_| ExactIndexStoreError::CounterOverflow)?;
-        if !metadata.is_file() || lease.logical_len()? != expected_length {
+        if batch.logical_len() != expected_length {
             return Err(ExactIndexStoreError::IdentityMismatch);
         }
 
-        let header = exact_range(&lease, 0, EXACT_INDEX_HEADER_BYTES)?;
+        let header = batch.read_at(0, EXACT_INDEX_HEADER_BYTES)?;
         let footer_offset = expected
             .file_length()
             .checked_sub(EXACT_INDEX_PAGE_BYTES)
             .ok_or(ExactIndexStoreError::IdentityMismatch)?;
-        let footer = exact_range(
-            &lease,
+        let footer = batch.read_at(
             u64::try_from(footer_offset).map_err(|_| ExactIndexStoreError::CounterOverflow)?,
             EXACT_INDEX_PAGE_BYTES,
         )?;
@@ -102,9 +101,10 @@ impl ImmutableExactIndexRun {
         visit_page_spans(
             &descriptor,
             descriptor.page_count(),
-            |offset, length| exact_range(&lease, offset, length),
+            |offset, length| Ok(batch.read_at(offset, length)?),
             |first, span| {
-                for (index, page_bytes) in span.chunks_exact(EXACT_INDEX_PAGE_BYTES).enumerate() {
+                let (page_slices, _) = span.as_chunks::<EXACT_INDEX_PAGE_BYTES>();
+                for (index, page_bytes) in page_slices.iter().enumerate() {
                     let page_ordinal = first + index;
                     let offset = descriptor
                         .page_offset(page_ordinal)
@@ -323,7 +323,7 @@ impl ImmutableExactIndexRun {
         let bytes = u64::try_from(
             bounds.len() * size_of::<ExactPageKeyBounds>() + size_of::<Box<[ExactPageKeyBounds]>>(),
         )
-        .map_or(u64::MAX, |value| value);
+        .unwrap_or(u64::MAX);
         self.bounds_cache.insert(
             crate::ReadCacheKey {
                 identity: self.descriptor.run_hash(),

@@ -73,15 +73,6 @@ pub(super) struct IndexEntry {
 }
 
 impl IndexEntry {
-    pub(super) fn from_encoded_record(
-        bytes: &[u8],
-        record_offset: u64,
-    ) -> Result<Vec<Self>, FormatError> {
-        let mut entries = Vec::new();
-        Self::append_from_encoded_record(bytes, record_offset, &mut entries)?;
-        Ok(entries)
-    }
-
     pub(super) fn append_from_encoded_record(
         bytes: &[u8],
         record_offset: u64,
@@ -433,7 +424,12 @@ pub(super) fn valid_recovery_index_entry_geometry(
             .is_some_and(|end| end <= entry.record_decoded_length)
 }
 
-pub(super) fn encode_index(entries: &[IndexEntry]) -> Result<Vec<u8>, FormatError> {
+/// Writes directly into the zero-initialized Index region of the final image.
+/// Reserved fields and the CRC slot start at zero in all builder variants.
+pub(super) fn encode_index_into_zeroed(
+    entries: &[IndexEntry],
+    bytes: &mut [u8],
+) -> Result<(), FormatError> {
     let entries_bytes = entries
         .len()
         .checked_mul(INDEX_ENTRY_BYTES_USIZE)
@@ -442,32 +438,47 @@ pub(super) fn encode_index(entries: &[IndexEntry]) -> Result<Vec<u8>, FormatErro
         .checked_add(entries_bytes)
         .ok_or(FormatError::ArithmeticOverflow)?;
     let entry_count = u32::try_from(entries.len()).map_err(|_| FormatError::ArithmeticOverflow)?;
-    let mut bytes = vec![0_u8; length];
-    bytes[0..8].copy_from_slice(INDEX_MAGIC);
-    put_u16(&mut bytes, 8, FORMAT_VERSION);
-    put_u16(&mut bytes, 10, 64);
-    put_u16(&mut bytes, 12, 128);
-    put_u16(&mut bytes, 14, 1);
-    put_u32(&mut bytes, 32, entry_count);
-    for (ordinal, entry) in entries.iter().enumerate() {
-        let start = INDEX_HEADER_BYTES_USIZE
-            .checked_add(
-                ordinal
-                    .checked_mul(INDEX_ENTRY_BYTES_USIZE)
-                    .ok_or(FormatError::ArithmeticOverflow)?,
-            )
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        entry.encode(&mut bytes[start..start + INDEX_ENTRY_BYTES_USIZE]);
+    if bytes.len() != length {
+        return Err(FormatError::InvalidContainerLayout);
     }
-    let checksum = crc32c::crc32c(&bytes);
-    put_u32(&mut bytes, INDEX_CRC_OFFSET, checksum);
-    Ok(bytes)
+    debug_assert!(bytes.iter().all(|byte| *byte == 0));
+    bytes[0..8].copy_from_slice(INDEX_MAGIC);
+    put_u16(bytes, 8, FORMAT_VERSION);
+    put_u16(bytes, 10, 64);
+    put_u16(bytes, 12, 128);
+    put_u16(bytes, 14, 1);
+    put_u32(bytes, 32, entry_count);
+    let (rows, _) = bytes[INDEX_HEADER_BYTES_USIZE..].as_chunks_mut::<INDEX_ENTRY_BYTES_USIZE>();
+    for (entry, destination) in entries.iter().zip(rows) {
+        entry.encode(destination);
+    }
+    let checksum = crc32c::crc32c(bytes);
+    put_u32(bytes, INDEX_CRC_OFFSET, checksum);
+    Ok(())
+}
+
+/// Compare with the already resident, freshly derived directory without
+/// allocating another full set of Index entries.
+pub(super) fn verify_index(
+    bytes: &[u8],
+    expected_count: u32,
+    expected: &[IndexEntry],
+) -> Result<(), FormatError> {
+    let entries = decode_index(bytes, expected_count)?;
+    let mut matches = entries.len() == expected.len();
+    for (i, entry) in entries.enumerate() {
+        matches &= expected.get(i) == Some(&entry?);
+    }
+    if !matches {
+        return Err(FormatError::IndexRecordMismatch);
+    }
+    Ok(())
 }
 
 pub(super) fn decode_index(
     bytes: &[u8],
     expected_count: u32,
-) -> Result<Vec<IndexEntry>, FormatError> {
+) -> Result<impl ExactSizeIterator<Item = Result<IndexEntry, FormatError>> + '_, FormatError> {
     if bytes.len() < INDEX_HEADER_BYTES_USIZE || &bytes[0..8] != INDEX_MAGIC {
         return Err(FormatError::InvalidRecoveryIndex);
     }
@@ -497,22 +508,20 @@ pub(super) fn decode_index(
     {
         return Err(FormatError::InvalidRecoveryIndex);
     }
-    let mut entries = Vec::with_capacity(count_usize);
-    for ordinal in 0..count_usize {
-        let start = INDEX_HEADER_BYTES_USIZE + ordinal * INDEX_ENTRY_BYTES_USIZE;
-        entries.push(IndexEntry::decode(
-            &bytes[start..start + INDEX_ENTRY_BYTES_USIZE],
-        )?);
-    }
-    if entries.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(FormatError::InvalidRecoveryIndex);
-    }
-    if entries.windows(2).any(|pair| {
-        pair[0].chunk_id == pair[1].chunk_id && pair[0].logical_length != pair[1].logical_length
-    }) {
-        return Err(FormatError::InvalidRecoveryIndex);
-    }
-    Ok(entries)
+    let mut previous: Option<IndexEntry> = None;
+    let (rows, _) = bytes[INDEX_HEADER_BYTES_USIZE..].as_chunks::<INDEX_ENTRY_BYTES_USIZE>();
+    Ok(rows.iter().map(move |record| {
+        let entry = IndexEntry::decode(record)?;
+        if previous.is_some_and(|prior| {
+            prior >= entry
+                || (prior.chunk_id == entry.chunk_id
+                    && prior.logical_length != entry.logical_length)
+        }) {
+            return Err(FormatError::InvalidRecoveryIndex);
+        }
+        previous = Some(entry);
+        Ok(entry)
+    }))
 }
 
 pub(super) fn encode_footer(
@@ -586,68 +595,27 @@ pub(super) fn decode_footer(bytes: &[u8]) -> Result<Footer, FormatError> {
     })
 }
 
-pub(super) fn calculate_container_commitment(
-    bytes: &[u8],
-    header: &ContainerHeader,
-) -> Result<[u8; 32], FormatError> {
-    let index_offset =
-        usize::try_from(header.layout.index_offset).map_err(|_| FormatError::ArithmeticOverflow)?;
-    let index_length =
-        usize::try_from(header.layout.index_length).map_err(|_| FormatError::ArithmeticOverflow)?;
-    let index_end = index_offset
-        .checked_add(index_length)
-        .ok_or(FormatError::ArithmeticOverflow)?;
-    let footer_offset = usize::try_from(header.layout.footer_offset)
-        .map_err(|_| FormatError::ArithmeticOverflow)?;
-    let file_length =
-        usize::try_from(header.layout.file_length).map_err(|_| FormatError::ArithmeticOverflow)?;
-    if bytes.len() != file_length
-        || index_end > footer_offset
-        || footer_offset
-            .checked_add(FOOTER_BYTES_USIZE)
-            .is_none_or(|end| end != bytes.len())
-    {
-        return Err(FormatError::InvalidContainerLayout);
+/// V1 commits the sealed header, Record headers and Chunk Tables, exact
+/// Recovery Index, and the footer with its hash and CRC fields zeroed.
+pub(super) struct ContainerCommitment(blake3::Hasher);
+
+impl ContainerCommitment {
+    pub(super) fn new(header: &[u8]) -> Self {
+        let mut hash = blake3::Hasher::new();
+        hash.update(CONTAINER_COMMITMENT_DOMAIN_V1);
+        hash.update(header);
+        Self(hash)
     }
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(CONTAINER_COMMITMENT_DOMAIN_V1);
-    hasher.update(&bytes[..HEADER_BYTES]);
-    let mut cursor = HEADER_BYTES;
-    for _ in 0..header.layout.record_count {
-        let fixed_end = cursor
-            .checked_add(RECORD_HEADER_BYTES)
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        if fixed_end > index_offset {
-            return Err(FormatError::InvalidContainerLayout);
-        }
-        let chunk_count = usize::try_from(get_u32(bytes, cursor + 56))
-            .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let table_end = fixed_end
-            .checked_add(
-                chunk_count
-                    .checked_mul(CHUNK_TABLE_ENTRY_BYTES)
-                    .ok_or(FormatError::ArithmeticOverflow)?,
-            )
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        let record_length = usize::try_from(get_u32(bytes, cursor + 32))
-            .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let record_end = cursor
-            .checked_add(record_length)
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        if table_end > record_end || record_end > index_offset {
-            return Err(FormatError::InvalidContainerLayout);
-        }
-        hasher.update(&bytes[cursor..table_end]);
-        cursor = record_end;
+    pub(super) fn append_prefix(&mut self, prefix: &[u8]) {
+        self.0.update(prefix);
     }
-    if cursor != index_offset {
-        return Err(FormatError::InvalidContainerLayout);
+
+    pub(super) fn finish(mut self, index: &[u8], footer: &[u8]) -> [u8; 32] {
+        self.0.update(index);
+        self.0.update(&footer[..FOOTER_HASH_OFFSET]);
+        self.0.update(&[0_u8; 36]);
+        self.0.update(&footer[FOOTER_CRC_OFFSET + 4..]);
+        *self.0.finalize().as_bytes()
     }
-    hasher.update(&bytes[index_offset..index_end]);
-    let footer = &bytes[footer_offset..];
-    hasher.update(&footer[..FOOTER_HASH_OFFSET]);
-    hasher.update(&[0_u8; 36]);
-    hasher.update(&footer[FOOTER_CRC_OFFSET + 4..]);
-    Ok(*hasher.finalize().as_bytes())
 }

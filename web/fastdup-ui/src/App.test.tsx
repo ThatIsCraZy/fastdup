@@ -50,6 +50,15 @@ describe("FastDup Control Plane UI", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /UI-Einstellungen|UI settings/ }));
   }
 
+  async function openNewShare() {
+    await screen.findByRole("button", { name: /admin administrator/i });
+    fireEvent.click(screen.getByRole("button", { name: /smb-freigaben/i }));
+    // The session can appear before the repository snapshot enables creation.
+    const create = screen.getByRole("button", { name: /freigabe anlegen/i });
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+  }
+
   it("zeigt die Reduktionsbasis und fehlende Belegung ohne erfundenen Faktor", async () => {
     const original = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith("/snapshot")
@@ -79,7 +88,8 @@ describe("FastDup Control Plane UI", () => {
     await openUiPreferences();
     fireEvent.change(await screen.findByRole("combobox", { name: "UI-Sprache" }), { target: { value: "en" } });
     await screen.findByRole("button", { name: "Overview" });
-    expect(document.documentElement.lang).toBe("en");
+    // The provider updates the document in an effect after rendering the translation.
+    await waitFor(() => expect(document.documentElement.lang).toBe("en"));
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/session/language", expect.objectContaining({method:"PUT", body:JSON.stringify({language:"en"})}));
     fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
     fireEvent.click(screen.getByRole("button", { name: "SMB Shares" }));
@@ -149,7 +159,7 @@ describe("FastDup Control Plane UI", () => {
     ]) {
       fireEvent.click(screen.getByRole("button", { name: navigation }));
       expect(
-        screen.getByRole("heading", { name: heading, level: 1 }),
+        await screen.findByRole("heading", { name: heading, level: 1 }),
       ).toBeVisible();
     }
   });
@@ -707,11 +717,7 @@ describe("FastDup Control Plane UI", () => {
 
   it("bietet pro Share eine harte logische Quota mit GB-TB-PB-Auswahl an", async () => {
     render(<App />);
-    await screen.findByRole("button", { name: /admin administrator/i });
-    fireEvent.click(screen.getByRole("button", { name: /smb-freigaben/i }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: /freigabe anlegen/i }),
-    );
+    await openNewShare();
 
     const value = screen.getByRole("spinbutton", { name: /kapazitätswert/i });
     const unit = screen.getByRole("combobox", { name: /kapazitätseinheit/i });
@@ -725,9 +731,7 @@ describe("FastDup Control Plane UI", () => {
 
   it("öffnet den Share-Editor als benanntes Modal und schließt mit Escape", async () => {
     render(<App />);
-    await screen.findByRole("button", { name: /admin administrator/i });
-    fireEvent.click(screen.getByRole("button", { name: /smb-freigaben/i }));
-    fireEvent.click(screen.getByRole("button", { name: /freigabe anlegen/i }));
+    await openNewShare();
     const dialog = screen.getByRole("dialog", { name: "Neue Freigabe" });
     expect(dialog.tagName).toBe("DIALOG");
     expect(dialog).toHaveAttribute("open");
@@ -739,9 +743,7 @@ describe("FastDup Control Plane UI", () => {
 
   it("schaltet Similarity pro Freigabe unabhängig vom Repository-Standard", async () => {
     render(<App />);
-    await screen.findByRole("button", { name: /admin administrator/i });
-    fireEvent.click(screen.getByRole("button", { name: /smb-freigaben/i }));
-    fireEvent.click(await screen.findByRole("button", { name: /freigabe anlegen/i }));
+    await openNewShare();
     const policy = screen.getByRole("combobox", { name: /advanced reduction für diese freigabe/i });
     expect(policy).toHaveValue("off");
     fireEvent.change(policy, { target: { value: "dependent_v1" } });

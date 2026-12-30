@@ -82,11 +82,6 @@ impl SimilarityIndexPartitionRef {
     }
 
     #[must_use]
-    pub const fn partition_count(self) -> u16 {
-        self.partition_count
-    }
-
-    #[must_use]
     pub const fn run_hash(self) -> [u8; 32] {
         self.run_hash
     }

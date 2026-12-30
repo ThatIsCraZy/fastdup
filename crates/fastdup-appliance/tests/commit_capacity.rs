@@ -189,7 +189,7 @@ fn rejected_write_never_enters_the_live_namespace() {
     else {
         panic!("read reply")
     };
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, [] as [u8; 0]);
 
     namespace
         .dispatch(
@@ -714,32 +714,24 @@ fn sequential_clones_do_not_exhaust_metadata_by_syscall_count() {
     namespace.install_commit_capacity_admission(governor.clone());
     let source_inode = InodeId::new(2).expect("source inode id");
     let target_inode = InodeId::new(3).expect("target inode id");
-    let Reply::Opened(source_handle) = namespace
-        .dispatch(
-            CALLER,
-            Operation::Open {
-                inode: source_inode,
-                options: OpenOptions::READ_ONLY,
-                truncate: false,
-            },
-        )
-        .expect("source open")
-    else {
-        panic!("source open reply")
+    let open = |inode, options| {
+        let Reply::Opened(handle) = namespace
+            .dispatch(
+                CALLER,
+                Operation::Open {
+                    inode,
+                    options,
+                    truncate: false,
+                },
+            )
+            .expect("open clone fixture")
+        else {
+            panic!("open reply")
+        };
+        handle
     };
-    let Reply::Opened(target_handle) = namespace
-        .dispatch(
-            CALLER,
-            Operation::Open {
-                inode: target_inode,
-                options: OpenOptions::READ_WRITE,
-                truncate: false,
-            },
-        )
-        .expect("target open")
-    else {
-        panic!("target open reply")
-    };
+    let source_handle = open(source_inode, OpenOptions::READ_ONLY);
+    let target_handle = open(target_inode, OpenOptions::READ_WRITE);
 
     // A synthetic-full transform compiles its target from tens of thousands
     // of sequential 4-MiB extent clones. Each clone adds one prepared

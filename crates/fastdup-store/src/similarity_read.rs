@@ -35,23 +35,7 @@ impl ImmutableSimilarityRun {
         observe_bucket_page: impl FnMut(&SimilarityBucketPage),
     ) -> Result<Self, SimilarityIndexStoreError> {
         let _read_reason = crate::MetadataReadScope::enter(crate::MetadataReadReason::IndexAudit);
-        let independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
-        let metadata = lease.file().metadata()?;
-        if !metadata.is_file() || lease.logical_len()? != expected.file_length() {
-            return Err(SimilarityIndexStoreError::IdentityMismatch);
-        }
-
-        let header = exact_range(&lease, 0, SIMILARITY_INDEX_HEADER_BYTES)?;
-        let footer_offset = usize::try_from(expected.footer_offset())
-            .map_err(|_| SimilarityIndexStoreError::CounterOverflow)?;
-        let footer = exact_range(&lease, footer_offset, SIMILARITY_INDEX_HEADER_BYTES)?;
-        let descriptor =
-            SimilarityIndexRunDescriptor::decode(&header, &footer, expected.file_length())?;
-        if descriptor != expected {
-            return Err(SimilarityIndexStoreError::IdentityMismatch);
-        }
-
-        drop(independent);
+        let descriptor = expected;
         let (minimum_bucket_key, maximum_bucket_key) =
             audit_source(&lease, descriptor, page_cache, observe_bucket_page)?;
         Ok(Self {
@@ -74,10 +58,84 @@ impl ImmutableSimilarityRun {
         self.maximum_bucket_key
     }
 
-    pub(crate) fn page(&self, offset: u64) -> Result<Vec<u8>, SimilarityIndexStoreError> {
-        let offset =
-            usize::try_from(offset).map_err(|_| SimilarityIndexStoreError::IndexCorruption)?;
-        exact_range(&self.lease, offset, SIMILARITY_INDEX_PAGE_BYTES)
+    /// Full-bucket compaction consumes a complete partition in key order,
+    /// while Entry ordinals jump between pages. Hold one bounded partition
+    /// per cursor and fetch only contiguous holes in its decoded page cache.
+    pub(crate) fn compaction_pages(
+        &self,
+        cache: &SimilarityPageCache,
+    ) -> Result<Option<PartitionPages>, SimilarityIndexStoreError> {
+        let run = self.descriptor;
+        if run.page_count().saturating_add(run.bucket_page_count())
+            > SIMILARITY_AUDIT_RETAINED_PAGE_LIMIT
+        {
+            return Ok(None);
+        }
+        let hash = run.run_hash();
+        Ok(Some(PartitionPages {
+            entries: load_page_holes(
+                &self.lease,
+                run.page_count(),
+                |ordinal| cache.get_entry(hash, ordinal),
+                |ordinal| run.page_offset(ordinal),
+                |ordinal, bytes| run.decode_page(ordinal, bytes),
+            )?,
+            buckets: load_page_holes(
+                &self.lease,
+                run.bucket_page_count(),
+                |ordinal| cache.get_bucket(hash, ordinal),
+                |ordinal| run.bucket_page_offset(ordinal),
+                |ordinal, bytes| run.decode_bucket_page(ordinal, bytes),
+            )?,
+        }))
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
+        self.lease.read_at(offset, length)
+    }
+}
+
+/// Bucket references only depend on these fields of the verified Entry.
+/// A large Run can have hundreds of thousands of references in a different
+/// order than its Entries. Keep the exact fields for this audit only, even
+/// when pressure leaves no room for any reusable page.
+#[derive(Clone, Copy)]
+pub(super) struct BucketEvidence {
+    profile: u16,
+    length: u32,
+    features: [u64; 4],
+}
+
+impl BucketEvidence {
+    pub(super) fn new(
+        descriptor: SimilarityIndexRunDescriptor,
+        entry: SimilarityIndexEntry,
+    ) -> Self {
+        Self {
+            profile: entry.fingerprint_profile(),
+            length: similarity_bucket_length(descriptor.bucket_profile(), entry.logical_length()),
+            features: entry.superfeatures(),
+        }
+    }
+
+    pub(super) fn verify(self, key: SimilarityBucketKey) -> Result<(), SimilarityIndexStoreError> {
+        if self.profile != key.fingerprint_profile()
+            || self.length != key.logical_length()
+            || self.features.get(usize::from(key.slot())) != Some(&key.superfeature())
+        {
+            return Err(SimilarityIndexStoreError::IndexCorruption);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(entries: usize, max_bytes: usize) -> Option<Vec<Self>> {
+        // Larger legacy Runs and allocation failure use the paged fallback.
+        if entries > max_bytes / size_of::<Self>() {
+            return None;
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(entries).ok()?;
+        Some(values)
     }
 }
 
@@ -88,8 +146,19 @@ fn audit_source(
     observe_bucket_page: impl FnMut(&SimilarityBucketPage),
 ) -> Result<(SimilarityBucketKey, SimilarityBucketKey), SimilarityIndexStoreError> {
     let independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
+    // One fresh length snapshot and one copy of each endpoint cover the
+    // complete audit. The file lease prevents mutation during the walk.
+    let batch = lease.independent_read_batch()?;
+    if batch.logical_len() != descriptor.file_length() {
+        return Err(SimilarityIndexStoreError::IdentityMismatch);
+    }
+    let header = batch.read_at(0, SIMILARITY_INDEX_HEADER_BYTES)?;
+    let footer_offset = descriptor.footer_offset();
+    let footer = batch.read_at(footer_offset, SIMILARITY_INDEX_HEADER_BYTES)?;
+    if SimilarityIndexRunDescriptor::decode(&header, &footer, batch.logical_len())? != descriptor {
+        return Err(SimilarityIndexStoreError::IdentityMismatch);
+    }
     let mut audit = descriptor.start_hash_audit();
-    let header = exact_range(lease, 0, SIMILARITY_INDEX_HEADER_BYTES)?;
     audit.update(0, &header)?;
     // Bounded Runs keep their decoded pages only in this local set until
     // the complete-file hash passes. They are admitted to the shared cache
@@ -99,7 +168,15 @@ fn audit_source(
         .page_count()
         .checked_add(descriptor.bucket_page_count())
         .filter(|total| *total <= SIMILARITY_AUDIT_RETAINED_PAGE_LIMIT)
-        .map(|_| RetainedAuditPages::default());
+        .map(|_| PartitionPages::default());
+    let mut evidence = if retained.is_none() {
+        BucketEvidence::reserve(
+            descriptor.entry_count(),
+            SIMILARITY_AUDIT_RETAINED_PAGE_LIMIT * SIMILARITY_INDEX_PAGE_BYTES,
+        )
+    } else {
+        None
+    };
     if let Some(retained) = &mut retained {
         retained
             .entries
@@ -112,7 +189,7 @@ fn audit_source(
     }
 
     for_each_page_span(
-        lease,
+        |offset, length| batch.read_at(offset, length),
         |ordinal| descriptor.page_offset(ordinal),
         descriptor.page_count(),
         |ordinal, offset, bytes| {
@@ -123,6 +200,12 @@ fn audit_source(
                     return Err(SimilarityIndexStoreError::IndexCorruption);
                 }
                 retained.entries.push(Arc::new(page));
+            } else if let Some(evidence) = &mut evidence {
+                evidence.extend(
+                    page.entries()
+                        .iter()
+                        .map(|&entry| BucketEvidence::new(descriptor, entry)),
+                );
             }
             Ok(audit.update(offset, bytes)?)
         },
@@ -131,7 +214,7 @@ fn audit_source(
     // Verify the complete fresh on-disk hash and page ordering first. Cached
     // bytes cannot make a damaged publication pass this gate.
     for_each_page_span(
-        lease,
+        |offset, length| batch.read_at(offset, length),
         |ordinal| descriptor.bucket_page_offset(ordinal),
         descriptor.bucket_page_count(),
         |ordinal, offset, bytes| {
@@ -146,8 +229,7 @@ fn audit_source(
             Ok(audit.update(offset, bytes)?)
         },
     )?;
-    let footer_offset = descriptor.footer_offset();
-    audit.update(footer_offset, &exact_page(lease, footer_offset)?)?;
+    audit.update(footer_offset, &footer)?;
     audit.finish()?;
     drop(independent);
     // Post-audit retention is speculative warming: it may fill eviction-free
@@ -157,6 +239,7 @@ fn audit_source(
     let _warming = crate::ReadIntentScope::enter(crate::ReadIntent::Scan);
 
     if let Some(retained) = retained {
+        page_cache.prepare_audited_partition(retained.entries.len() + retained.buckets.len());
         let run_hash = descriptor.run_hash();
         for (ordinal, page) in retained.entries.iter().enumerate() {
             page_cache.insert_entry(run_hash, ordinal, Arc::clone(page));
@@ -164,9 +247,25 @@ fn audit_source(
         return walk_buckets_retained(descriptor, &retained, page_cache, observe_bucket_page);
     }
 
-    // The Run hash is now bound to the current immutable lease. Retain Entry
-    // pages in the shared budget before the nonlocal Bucket semantic walk.
-    // Admission may fail/shrink: correctness always has the bounded fallback.
+    // With no reusable space, the local evidence already covers every
+    // Entry. Only the sequential Bucket walk remains.
+    if evidence.is_none() || page_cache.can_warm_page() {
+        warm_entry_pages(lease, descriptor, page_cache)?;
+    }
+    walk_buckets(
+        lease,
+        descriptor,
+        page_cache,
+        evidence.as_deref(),
+        observe_bucket_page,
+    )
+}
+
+fn warm_entry_pages(
+    lease: &ImmutableFileLease,
+    descriptor: SimilarityIndexRunDescriptor,
+    page_cache: &SimilarityPageCache,
+) -> Result<(), SimilarityIndexStoreError> {
     let run_hash = descriptor.run_hash();
     let mut ordinal = 0;
     while ordinal < descriptor.page_count() {
@@ -187,26 +286,92 @@ fn audit_source(
             .page_offset(ordinal)
             .ok_or(SimilarityIndexStoreError::IndexCorruption)?;
         let bytes = page_span(lease, offset, span)?;
-        for (index, page_bytes) in bytes.chunks_exact(SIMILARITY_INDEX_PAGE_BYTES).enumerate() {
+        let (page_slices, _) = bytes.as_chunks::<SIMILARITY_INDEX_PAGE_BYTES>();
+        for (index, page_bytes) in page_slices.iter().enumerate() {
             let page = Arc::new(descriptor.decode_page(ordinal + index, page_bytes)?);
             page_cache.insert_entry(run_hash, ordinal + index, page);
         }
         ordinal += span;
     }
-    walk_buckets(lease, descriptor, page_cache, observe_bucket_page)
+    Ok(())
 }
 
 #[derive(Default)]
-struct RetainedAuditPages {
+pub(crate) struct PartitionPages {
     entries: Vec<Arc<SimilarityIndexPage>>,
     buckets: Vec<Arc<SimilarityBucketPage>>,
+}
+
+impl PartitionPages {
+    pub(crate) fn bucket(
+        &self,
+        ordinal: usize,
+    ) -> Result<Arc<SimilarityBucketPage>, SimilarityIndexStoreError> {
+        self.buckets
+            .get(ordinal)
+            .cloned()
+            .ok_or(SimilarityIndexStoreError::IndexCorruption)
+    }
+
+    pub(crate) fn entry(
+        &self,
+        ordinal: u32,
+    ) -> Result<SimilarityIndexEntry, SimilarityIndexStoreError> {
+        let ordinal =
+            usize::try_from(ordinal).map_err(|_| SimilarityIndexStoreError::IndexCorruption)?;
+        self.entries
+            .get(ordinal / fastdup_format::SIMILARITY_INDEX_ENTRIES_PER_PAGE)
+            .and_then(|page| {
+                page.entries()
+                    .get(ordinal % fastdup_format::SIMILARITY_INDEX_ENTRIES_PER_PAGE)
+            })
+            .copied()
+            .ok_or(SimilarityIndexStoreError::IndexCorruption)
+    }
+}
+
+fn load_page_holes<P>(
+    lease: &ImmutableFileLease,
+    count: usize,
+    cached: impl Fn(usize) -> Option<Arc<P>>,
+    offset: impl Fn(usize) -> Option<u64>,
+    decode: impl Fn(usize, &[u8]) -> Result<P, fastdup_format::SimilarityIndexFormatError>,
+) -> Result<Vec<Arc<P>>, SimilarityIndexStoreError> {
+    let mut pages: Vec<_> = (0..count).map(cached).collect();
+    let mut first = 0;
+    while first < count {
+        if pages[first].is_some() {
+            first += 1;
+            continue;
+        }
+        let span = pages[first..]
+            .iter()
+            .take(SIMILARITY_AUDIT_PAGES_PER_IO_V1)
+            .take_while(|page| page.is_none())
+            .count();
+        let start = offset(first).ok_or(SimilarityIndexStoreError::IndexCorruption)?;
+        let bytes = page_span(lease, start, span)?;
+        for (index, bytes) in bytes
+            .as_chunks::<SIMILARITY_INDEX_PAGE_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            pages[first + index] = Some(Arc::new(decode(first + index, bytes)?));
+        }
+        first += span;
+    }
+    pages
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or(SimilarityIndexStoreError::IndexCorruption)
 }
 
 /// Proves every Bucket reference against the Entry pages retained by the
 /// hash audit. No page is read from the lease a second time.
 fn walk_buckets_retained(
     descriptor: SimilarityIndexRunDescriptor,
-    retained: &RetainedAuditPages,
+    retained: &PartitionPages,
     page_cache: &SimilarityPageCache,
     mut observe_bucket_page: impl FnMut(&SimilarityBucketPage),
 ) -> Result<(SimilarityBucketKey, SimilarityBucketKey), SimilarityIndexStoreError> {
@@ -223,27 +388,8 @@ fn walk_buckets_retained(
         maximum_bucket_key = Some(page.last_key());
         observe_bucket_page(page);
         for reference in page.references() {
-            let entry_ordinal = usize::try_from(reference.entry_ordinal())
-                .map_err(|_| SimilarityIndexStoreError::IndexCorruption)?;
-            let entry = retained
-                .entries
-                .get(entry_ordinal / fastdup_format::SIMILARITY_INDEX_ENTRIES_PER_PAGE)
-                .and_then(|entry_page| {
-                    entry_page
-                        .entries()
-                        .get(entry_ordinal % fastdup_format::SIMILARITY_INDEX_ENTRIES_PER_PAGE)
-                })
-                .copied()
-                .filter(|_| entry_ordinal < descriptor.entry_count())
-                .ok_or(SimilarityIndexStoreError::IndexCorruption)?;
-            let key = reference.key();
-            if entry.fingerprint_profile() != key.fingerprint_profile()
-                || similarity_bucket_length(descriptor.bucket_profile(), entry.logical_length())
-                    != key.logical_length()
-                || entry.superfeatures().get(usize::from(key.slot())) != Some(&key.superfeature())
-            {
-                return Err(SimilarityIndexStoreError::IndexCorruption);
-            }
+            let entry = retained.entry(reference.entry_ordinal())?;
+            BucketEvidence::new(descriptor, entry).verify(reference.key())?;
         }
         page_cache.insert_bucket(run_hash, ordinal, Arc::clone(page));
     }
@@ -258,6 +404,7 @@ fn walk_buckets(
     lease: &ImmutableFileLease,
     descriptor: SimilarityIndexRunDescriptor,
     page_cache: &SimilarityPageCache,
+    evidence: Option<&[BucketEvidence]>,
     mut observe_bucket_page: impl FnMut(&SimilarityBucketPage),
 ) -> Result<(SimilarityBucketKey, SimilarityBucketKey), SimilarityIndexStoreError> {
     let run_hash = descriptor.run_hash();
@@ -277,21 +424,24 @@ fn walk_buckets(
         maximum_bucket_key = Some(page.last_key());
         observe_bucket_page(&page);
         for reference in page.references() {
-            let entry = mapped_entry(
-                lease,
-                descriptor,
-                reference.entry_ordinal(),
-                &mut semantic_entry_page,
-                page_cache,
-            )?;
-            let key = reference.key();
-            if entry.fingerprint_profile() != key.fingerprint_profile()
-                || similarity_bucket_length(descriptor.bucket_profile(), entry.logical_length())
-                    != key.logical_length()
-                || entry.superfeatures().get(usize::from(key.slot())) != Some(&key.superfeature())
-            {
-                return Err(SimilarityIndexStoreError::IndexCorruption);
-            }
+            let ordinal = reference.entry_ordinal();
+            let entry = if let Some(entries) = evidence {
+                *entries
+                    .get(ordinal as usize)
+                    .ok_or(SimilarityIndexStoreError::IndexCorruption)?
+            } else {
+                BucketEvidence::new(
+                    descriptor,
+                    mapped_entry(
+                        lease,
+                        descriptor,
+                        ordinal,
+                        &mut semantic_entry_page,
+                        page_cache,
+                    )?,
+                )
+            };
+            entry.verify(reference.key())?;
         }
         page_cache.insert_bucket(run_hash, ordinal, page);
     }
@@ -399,8 +549,8 @@ fn page_span(
 /// bytes; only the I/O granularity differs. Auditing a Run on every mount
 /// otherwise costs one 4 KiB Direct-I/O read per page, which is device-bound
 /// at a few thousand IOPS no matter how fast the Run can be streamed.
-fn for_each_page_span(
-    lease: &ImmutableFileLease,
+pub(super) fn for_each_page_span(
+    read: impl Fn(u64, usize) -> std::io::Result<Vec<u8>>,
     page_offset: impl Fn(usize) -> Option<u64>,
     count: usize,
     mut observe: impl FnMut(usize, u64, &[u8]) -> Result<(), SimilarityIndexStoreError>,
@@ -409,8 +559,9 @@ fn for_each_page_span(
     while ordinal < count {
         let span = SIMILARITY_AUDIT_PAGES_PER_IO_V1.min(count - ordinal);
         let first = page_offset(ordinal).ok_or(SimilarityIndexStoreError::IndexCorruption)?;
-        let bytes = page_span(lease, first, span)?;
-        for (index, page_bytes) in bytes.chunks_exact(SIMILARITY_INDEX_PAGE_BYTES).enumerate() {
+        let bytes = read(first, span * SIMILARITY_INDEX_PAGE_BYTES)?;
+        let (page_slices, _) = bytes.as_chunks::<SIMILARITY_INDEX_PAGE_BYTES>();
+        for (index, page_bytes) in page_slices.iter().enumerate() {
             let offset =
                 page_offset(ordinal + index).ok_or(SimilarityIndexStoreError::IndexCorruption)?;
             observe(ordinal + index, offset, page_bytes)?;
@@ -426,4 +577,37 @@ fn exact_range(
     length: usize,
 ) -> Result<Vec<u8>, SimilarityIndexStoreError> {
     Ok(lease.read_at(offset as u64, length)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_evidence_checks_the_exact_slot_profile_length_and_feature() {
+        let evidence = BucketEvidence {
+            profile: 1,
+            length: 65_536,
+            features: [5, 6, 7, 8],
+        };
+        let key = |profile, slot, length, feature| {
+            SimilarityBucketKey::new(profile, slot, length, feature).unwrap()
+        };
+        evidence.verify(key(1, 2, 65_536, 7)).unwrap();
+        for mismatch in [
+            key(2, 2, 65_536, 7),
+            key(1, 1, 65_536, 7),
+            key(1, 2, 32_768, 7),
+            key(1, 2, 65_536, 8),
+        ] {
+            assert!(matches!(
+                evidence.verify(mismatch),
+                Err(SimilarityIndexStoreError::IndexCorruption)
+            ));
+        }
+        let limit = 3 * size_of::<BucketEvidence>();
+        assert!(BucketEvidence::reserve(3, limit).is_some());
+        assert!(BucketEvidence::reserve(4, limit).is_none());
+        assert!(BucketEvidence::reserve(usize::MAX, limit).is_none());
+    }
 }

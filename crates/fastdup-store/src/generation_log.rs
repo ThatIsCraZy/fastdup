@@ -71,36 +71,26 @@ impl<'a, I: StorageIo> GenerationLog<'a, I> {
         };
 
         let target_name = SLOT_NAMES[target_slot];
-        let (verify_offset, verify_bytes) = if target_slot == snapshot.active_slot {
-            let offset = snapshot.bytes.len();
-            self.storage.write_at(
-                target_name,
-                u64::try_from(offset).map_err(|_| GenerationLogError::SegmentTooLarge)?,
-                &encoded_record,
-            )?;
-            (offset, expected[offset..].to_vec())
-        } else {
+        let verify_offset = if rotating {
+            // Clear an old suffix before changing the inactive slot. The
+            // bridge and successor are already contiguous in canonical order.
             self.storage.set_len(target_name, 0)?;
-            self.storage
-                .write_at(target_name, 0, &expected[..COMMIT_RECORD_BYTES])?;
-            self.storage.write_at(
-                target_name,
-                u64::try_from(COMMIT_RECORD_BYTES)
-                    .expect("ASSERT: Commit Record byte count fits u64"),
-                &expected[COMMIT_RECORD_BYTES..],
-            )?;
-            (0, expected.clone())
+            0
+        } else {
+            snapshot.bytes.len()
         };
+        let verify_bytes = &expected[verify_offset..];
+        let offset =
+            u64::try_from(verify_offset).map_err(|_| GenerationLogError::SegmentTooLarge)?;
+        self.storage.write_at(target_name, offset, verify_bytes)?;
         self.storage.set_len(
             target_name,
             u64::try_from(expected.len()).map_err(|_| GenerationLogError::SegmentTooLarge)?,
         )?;
 
-        let reread = self.storage.read_exact_at(
-            target_name,
-            u64::try_from(verify_offset).map_err(|_| GenerationLogError::SegmentTooLarge)?,
-            verify_bytes.len(),
-        )?;
+        let reread = self
+            .storage
+            .read_exact_at(target_name, offset, verify_bytes.len())?;
         if reread != verify_bytes {
             return Err(GenerationLogError::PublishVerificationMismatch);
         }
@@ -192,18 +182,12 @@ impl<'a, I: StorageIo> GenerationLog<'a, I> {
             .try_reserve_exact(SLOT_NAMES.len())
             .map_err(|_| GenerationLogError::OutOfMemory)?;
         for (slot, name) in SLOT_NAMES.into_iter().enumerate() {
-            let length = match self.storage.object_len(name) {
-                Ok(length) => length,
+            let bytes = match self.storage.read_bounded(name, maximum_slot_bytes()) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(GenerationLogError::SegmentTooLarge),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if length > maximum_slot_bytes() {
-                return Err(GenerationLogError::SegmentTooLarge);
-            }
-            let bytes = self.storage.read(name)?;
-            if u64::try_from(bytes.len()) != Ok(length) {
-                return Err(GenerationLogError::PublishVerificationMismatch);
-            }
             segments.push(decode_segment(slot, bytes)?);
         }
         select_current(segments)

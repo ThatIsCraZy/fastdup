@@ -180,7 +180,11 @@ pub fn record_exact_warm(value: Value) {
 }
 
 #[allow(clippy::too_many_lines, reason = "management snapshot projection")]
-pub fn snapshot(appliance: &FsAppliance, storage: &TelemetryStorageIo) -> Value {
+pub fn snapshot(
+    appliance: &FsAppliance,
+    storage: &TelemetryStorageIo,
+    early: fastdup_appliance::WriteThroughBytes,
+) -> Value {
     let admission = appliance.namespace().admission_status();
     let pipeline: Vec<_> = appliance
         .pipeline_timings()
@@ -233,10 +237,13 @@ pub fn snapshot(appliance: &FsAppliance, storage: &TelemetryStorageIo) -> Value 
     });
     json!({
         "metadataReads": {"intervalSeconds":metadata_reads.interval_seconds,"rows":metadata_rows},
+        "writeThrough": {"exactHitBytes":early.exact_hit,"newChunkBytes":early.new_chunk,
+            "physicalContainerBytes":early.physical_container},
         "allocatorMemory": allocator,
         "cacheBudget": {"maximumMemoryUsedBasisPoints":9200,
             "effectiveLimitBytes":budget.effective_limit_bytes,
             "availableBytes":budget.available_bytes,
+            "anticipatedPeerBytes":budget.anticipated_peer_bytes,
             "budgetBytes":budget.budget_bytes, "pools":pools},
         "codecBuffers": {"retainedBytes": buffers.retained_bytes, "activeBytes": buffers.active_bytes,
             "peakActiveBytes": buffers.peak_active_bytes, "hits": buffers.hits,
@@ -250,6 +257,11 @@ pub fn snapshot(appliance: &FsAppliance, storage: &TelemetryStorageIo) -> Value 
             "decompressions":read.decompressions(), "decompressionNanos":read.decompression_nanos(),
             "promotions":read.promotions(), "demotions":read.demotions(),
             "failures":read.compression_failures(), "bypasses":read.compression_bypasses(),
+            "writerWarmingSkippedBytes":read.writer_warming_skipped_bytes(),
+            "prefixTableHits":read.prefix_tables().hits,
+            "prefixTableAdmissions":read.prefix_tables().admissions,
+            "prefixTableRejections":read.prefix_tables().rejections,
+            "prefixTableResidentBytes":read.prefix_tables().resident_bytes,
             "workingBytes":read.codec_working_bytes(), "peakWorkingBytes":read.codec_peak_working_bytes(),
             "maxWorkingBytes":read.codec_max_working_bytes()
         },

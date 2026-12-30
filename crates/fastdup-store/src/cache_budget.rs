@@ -65,6 +65,13 @@ struct State {
     new_pool: bool,
     effective_limit: u64,
     available: u64,
+    forecast: Option<PeerForecast>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerForecast {
+    pending: u64,
+    ceiling: u64,
 }
 
 #[derive(Debug)]
@@ -197,6 +204,44 @@ impl CachePool {
         target
     }
 
+    /// One fully decoded index partition has a known size before admission.
+    /// Let it use spare capacity without waiting for several demand samples.
+    /// Respect both outstanding leases (including unacknowledged reductions)
+    /// and competing targets. This never initiates eviction in another pool.
+    pub(crate) fn borrow_idle_for_index(&self, requested: u64, pinned: u64) -> u64 {
+        let mut state = self
+            .broker
+            .0
+            .lock()
+            .expect("ASSERT: cache budget lock poisoned");
+        if state.hard_pressure
+            || state.forecast.is_some()
+            || state.psi_bps >= 500
+            || state.refreshed.elapsed() >= PERIOD
+        {
+            return 0;
+        }
+        let committed = state.pools.values().fold(0_u64, |sum, pool| {
+            sum.saturating_add(pool.leased.max(pool.desired))
+        });
+        let spare = state.budget.min(state.raw_budget).saturating_sub(committed);
+        let pool = state
+            .pools
+            .get_mut(&self.id)
+            .expect("ASSERT: registered cache pool exists");
+        // Defer to the next pressure sample if the pinned floor changed or
+        // this pool has yet to surrender a previous grant.
+        if pool.pinned != pinned || pool.leased > pool.desired {
+            return 0;
+        }
+        let granted = requested
+            .min(spare)
+            .min(pool.maximum.saturating_sub(pool.leased));
+        pool.leased += granted;
+        pool.desired = pool.desired.max(pool.leased);
+        granted
+    }
+
     /// Releases a donor's unused lease only after its admissions and evictions
     /// have completed under the cache's own lock. Fixed metadata stays charged.
     ///
@@ -260,11 +305,43 @@ impl Broker {
             new_pool: false,
             effective_limit: 0,
             available: 0,
+            forecast: None,
         }))
     }
 }
 
 impl State {
+    fn observed_resident(&self) -> u64 {
+        self.pools.values().fold(0_u64, |sum, pool| {
+            sum.saturating_add(pool.observed.resident_bytes)
+        })
+    }
+
+    fn anticipate_peer(&mut self, snapshot: MemoryPressureSnapshot, pending: u64) {
+        let effective = snapshot.effective_limit_bytes();
+        let pending = pending.min(effective / 3);
+        if pending == 0 {
+            self.forecast = None;
+            return;
+        }
+        let target = self
+            .observed_resident()
+            .saturating_add(snapshot.available_bytes().min(effective))
+            .saturating_sub(cache_growth_watermark(effective))
+            .saturating_sub(pending);
+        // Anchor the cap once per burst. Evictions lower accounting before
+        // the allocator releases pages. Repeatedly deducting the full forecast
+        // from that smaller value would empty the cache while waiting for RSS.
+        let previous = self.forecast.map_or(0, |old| {
+            old.ceiling
+                .saturating_sub(pending.saturating_sub(old.pending))
+        });
+        self.forecast = Some(PeerForecast {
+            pending,
+            ceiling: target.max(previous),
+        });
+    }
+
     fn rebalance(&mut self, snapshot: MemoryPressureSnapshot) {
         let elapsed = self.refreshed.elapsed();
         self.refreshed = Instant::now();
@@ -486,9 +563,7 @@ impl State {
         let previous_effective_limit = self.effective_limit;
         self.effective_limit = snapshot.effective_limit_bytes();
         self.available = snapshot.available_bytes();
-        let resident = self.pools.values().fold(0_u64, |sum, pool| {
-            sum.saturating_add(pool.observed.resident_bytes)
-        });
+        let resident = self.observed_resident();
         let reserve = cache_memory_reserve(snapshot.effective_limit_bytes());
         let unscaled = resident
             .saturating_add(
@@ -513,12 +588,15 @@ impl State {
         if psi >= 500 {
             raw /= 2;
         }
+        let forecast_limit = self.forecast.map_or(u64::MAX, |f| f.ceiling);
+        raw = raw.min(forecast_limit);
         self.raw_budget = raw;
         self.psi_bps = psi;
         self.hard_pressure = swap
             > crate::memory_budget::swap_grace_bytes(snapshot.effective_limit_bytes())
             || psi >= 2_000
             || snapshot.available_bytes() < reserve
+            || self.budget > forecast_limit
             || (previous_effective_limit != 0
                 && snapshot.effective_limit_bytes() < previous_effective_limit)
             || raw == 0;
@@ -548,7 +626,17 @@ impl State {
                 .max(1);
             self.budget.saturating_sub(deficit.min(allowed))
         }
-        .min(ceiling);
+        .min(ceiling)
+        // Admission can fill an unused lease faster than the broker samples
+        // memory. Stop granting that headroom *before* reaching the reserve.
+        // This cap alone never evicts a resident byte. Below the reserve the
+        // existing pressure response still shrinks the budget.
+        .min(
+            resident.saturating_add(
+                self.available
+                    .saturating_sub(cache_growth_watermark(self.effective_limit)),
+            ),
+        );
     }
 
     fn retain_target_budget(&mut self, fixed: u64, distributable: u64) {
@@ -620,6 +708,13 @@ pub const fn cache_memory_reserve(effective: u64) -> u64 {
     effective / 100 * 8 + (effective % 100 * 8).div_ceil(100)
 }
 
+/// Leave a gap between stopping growth and evicting live entries. Freed
+/// allocations can stay in glibc arenas for several sampling periods.
+pub(crate) fn cache_growth_watermark(effective: u64) -> u64 {
+    let reserve = cache_memory_reserve(effective);
+    reserve + (reserve / 2).min(1024 * MIB)
+}
+
 fn bounded_share(budget: u64, basis_points: u64, minimum: u64, maximum: u64) -> u64 {
     if budget == 0 {
         return 0;
@@ -633,6 +728,18 @@ fn bounded_share(budget: u64, basis_points: u64, minimum: u64, maximum: u64) -> 
 fn system_broker() -> &'static Arc<Broker> {
     static BROKER: OnceLock<Arc<Broker>> = OnceLock::new();
     BROKER.get_or_init(|| Arc::new(Broker::new()))
+}
+
+pub(crate) fn anticipate_peer_memory(snapshot: Option<MemoryPressureSnapshot>, pending: u64) {
+    let mut state = system_broker()
+        .0
+        .lock()
+        .expect("ASSERT: cache budget lock poisoned");
+    if let Some(snapshot) = snapshot {
+        state.anticipate_peer(snapshot, pending);
+    } else {
+        state.forecast = None;
+    }
 }
 
 /// One pool's last sampled accounting and reuse counters.
@@ -653,6 +760,7 @@ pub struct CachePoolStatus {
 pub struct CacheBudgetStatus {
     pub effective_limit_bytes: u64,
     pub available_bytes: u64,
+    pub anticipated_peer_bytes: u64,
     pub budget_bytes: u64,
     pub raw_budget_bytes: u64,
     pub psi_bps: u32,
@@ -673,6 +781,7 @@ pub fn cache_budget_status() -> CacheBudgetStatus {
     CacheBudgetStatus {
         effective_limit_bytes: state.effective_limit,
         available_bytes: state.available,
+        anticipated_peer_bytes: state.forecast.map_or(0, |f| f.pending),
         budget_bytes: state.budget,
         raw_budget_bytes: state.raw_budget,
         psi_bps: state.psi_bps,
@@ -711,6 +820,144 @@ mod tests {
             .checked_sub(PERIOD)
             .unwrap_or_else(Instant::now);
         state.rebalance(snapshot);
+    }
+
+    #[test]
+    fn audited_index_can_only_borrow_unused_current_leases() {
+        let broker = Arc::new(Broker::new());
+        let index = pool(&broker, CacheFallback::Data);
+        let other = pool(&broker, CacheFallback::Metadata);
+        let target = index.target(pressure(), CacheObservation::default());
+        index.applied(target, 0);
+        {
+            let mut state = broker.0.lock().unwrap();
+            let peer = state.pools.get_mut(&other.id).unwrap();
+            peer.leased = 40_000;
+            peer.desired = 20_000;
+            state.raw_budget = 80_000;
+        }
+        // The outstanding donor lease stays charged. A pinned change can
+        // only be reconciled by the ordinary refresh path.
+        assert_eq!(index.borrow_idle_for_index(10_000, 1), 0);
+        assert_eq!(index.borrow_idle_for_index(100_000, 0), 40_000 - target);
+        assert_eq!(index.borrow_idle_for_index(1, 0), 0);
+        index.applied(40_000, 39_000);
+        {
+            let mut state = broker.0.lock().unwrap();
+            let peer = state.pools.get_mut(&other.id).unwrap();
+            peer.leased = 5_000;
+            peer.desired = 39_999;
+        }
+        assert_eq!(index.borrow_idle_for_index(30_000, 0), 1);
+    }
+
+    #[test]
+    fn speculative_index_growth_stops_for_pressure_or_incoming_transport() {
+        let broker = Arc::new(Broker::new());
+        let index = pool(&broker, CacheFallback::Data);
+        let target = index.target(pressure(), CacheObservation::default());
+        index.applied(target, 0);
+        assert_eq!(index.borrow_idle_for_index(1024, 0), 1024);
+        broker.0.lock().unwrap().anticipate_peer(pressure(), 20_000);
+        assert_eq!(index.borrow_idle_for_index(1024, 0), 0);
+        broker.0.lock().unwrap().anticipate_peer(pressure(), 0);
+        tick(&broker, pressure().with_psi(550));
+        assert_eq!(index.borrow_idle_for_index(1024, 0), 0);
+        tick(&broker, MemoryPressureSnapshot::new(100_000, 1, 0));
+        assert_eq!(index.borrow_idle_for_index(1024, 0), 0);
+    }
+
+    #[test]
+    fn peer_forecast_does_not_count_evictions_twice_while_arenas_retain_pages() {
+        let broker = Arc::new(Broker::new());
+        let cache = pool(&broker, CacheFallback::Data);
+        let mut state = broker.0.lock().unwrap();
+        let snapshot = MemoryPressureSnapshot::new(100_000, 12_000, 0);
+        state
+            .pools
+            .get_mut(&cache.id)
+            .unwrap()
+            .observed
+            .resident_bytes = 70_000;
+        state.budget = 70_000;
+        state.anticipate_peer(snapshot, 20_000);
+        state.refresh_headroom(snapshot, Duration::from_secs(16));
+        assert_eq!(state.budget, 50_000);
+        state
+            .pools
+            .get_mut(&cache.id)
+            .unwrap()
+            .observed
+            .resident_bytes = 50_000;
+        state.anticipate_peer(snapshot, 20_000);
+        state.refresh_headroom(snapshot, Duration::from_secs(16));
+        assert_eq!(state.budget, 50_000);
+
+        // More workers require only the incremental forecast. Real Swap
+        // pressure still wins, and an idle peer removes the ceiling.
+        state.anticipate_peer(snapshot, 25_000);
+        state.refresh_headroom(snapshot, Duration::from_secs(16));
+        assert_eq!(state.budget, 45_000);
+        state.refresh_headroom(
+            MemoryPressureSnapshot::new(100_000, 12_000, 9_000),
+            Duration::from_secs(16),
+        );
+        assert_eq!(state.budget, 0);
+        state.anticipate_peer(snapshot, 0);
+        state.refresh_headroom(snapshot, PERIOD);
+        assert_eq!(state.budget, 50_000);
+    }
+
+    #[test]
+    fn growth_stops_before_pressure_without_evicting_warm_entries() {
+        let broker = Arc::new(Broker::new());
+        let cache = pool(&broker, CacheFallback::Data);
+        let mut state = broker.0.lock().unwrap();
+        let resident = 60_000;
+        state
+            .pools
+            .get_mut(&cache.id)
+            .unwrap()
+            .observed
+            .resident_bytes = resident;
+        state.refresh_headroom(pressure(), PERIOD);
+        assert!(state.budget > resident);
+        let limit = pressure().effective_limit_bytes();
+        let reserve = cache_memory_reserve(limit);
+        let watermark = cache_growth_watermark(limit);
+        assert!(watermark > reserve);
+        for available in [watermark + 512, watermark, reserve + 1, reserve] {
+            state.refresh_headroom(MemoryPressureSnapshot::new(limit, available, 0), PERIOD);
+            assert!(!state.hard_pressure);
+            assert_eq!(state.budget, resident + available.saturating_sub(watermark));
+        }
+        state.refresh_headroom(MemoryPressureSnapshot::new(limit, reserve - 256, 0), PERIOD);
+        assert!(state.hard_pressure);
+        assert!(state.budget < resident);
+        state.refresh_headroom(pressure(), PERIOD);
+        assert!(state.budget > resident);
+    }
+
+    #[test]
+    fn growth_margin_is_bounded_and_a_lower_limit_takes_precedence() {
+        assert_eq!(cache_growth_watermark(0), 0);
+        assert_eq!(
+            cache_growth_watermark(u64::MAX) - cache_memory_reserve(u64::MAX),
+            1024 * MIB
+        );
+        let broker = Arc::new(Broker::new());
+        let cache = pool(&broker, CacheFallback::Data);
+        let mut state = broker.0.lock().unwrap();
+        state
+            .pools
+            .get_mut(&cache.id)
+            .unwrap()
+            .observed
+            .resident_bytes = 80_000;
+        state.refresh_headroom(pressure(), PERIOD);
+        state.refresh_headroom(MemoryPressureSnapshot::new(50_000, 5_000, 0), PERIOD);
+        assert!(state.hard_pressure);
+        assert_eq!(state.budget, 46_000);
     }
 
     #[test]

@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fastdup_copy_metrics::copy_telemetry;
-use fastdup_format::{HEADER_BYTES, VerifiedContainerPublication};
+use fastdup_format::VerifiedContainerPublication;
 use fastdup_io_uring::{IoUringStorageConfig, IoUringStorageIo};
-use fastdup_store::{OwnedContainerPublication, StorageIo, StoreError, publication_sample_ranges};
+use fastdup_store::{OwnedContainerPublication, StorageIo, StoreError};
 
 #[derive(Clone, Debug)]
 pub(super) struct TelemetryStorageIo {
@@ -19,6 +19,27 @@ pub(super) struct TelemetryStorageIo {
 }
 
 impl TelemetryStorageIo {
+    fn record_whole_read(&self, length: usize) {
+        if self.enabled {
+            self.telemetry.whole_reads.fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .whole_read_bytes
+                .fetch_add(length as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn record_range(&self, name: &str, offset: u64, length: usize) {
+        if !self.enabled {
+            return;
+        }
+        self.telemetry.classify_range_read(name, offset, length);
+        self.telemetry.range_reads.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.range_read_bytes.fetch_add(
+            u64::try_from(length).expect("ASSERT: range-read length fits u64"),
+            Ordering::Relaxed,
+        );
+    }
+
     pub(super) fn open(root: &Path, enabled: bool) -> io::Result<Self> {
         let inner = IoUringStorageIo::open(root, IoUringStorageConfig::default())?;
         Ok(Self::new(inner, enabled))
@@ -51,6 +72,16 @@ impl TelemetryStorageIo {
             self.telemetry.write_bytes.load(Ordering::Relaxed),
             self.telemetry.nonsequential_writes.load(Ordering::Relaxed),
         );
+    }
+
+    fn record_write(&self, name: &str, offset: u64, length: usize) {
+        if self.enabled {
+            self.telemetry.classify_write(name, offset, length);
+            self.telemetry.writes.fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .write_bytes
+                .fetch_add(length as u64, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn emit_backend_state(&self) {
@@ -137,32 +168,33 @@ impl DataIoTelemetry {
         }
     }
 
-    fn record_owned_publication(&self, temporary_name: &str, sealed_bytes: usize) {
-        let ranges = publication_sample_ranges(sealed_bytes)
-            .expect("ASSERT: owned publication has valid format-v1 sample ranges");
-        let sealed_bytes =
-            u64::try_from(sealed_bytes).expect("ASSERT: format-v1 Container length fits u64");
-        let durable_write_bytes = sealed_bytes
-            .checked_add(
-                u64::try_from(HEADER_BYTES).expect("ASSERT: format Header length fits u64"),
-            )
-            .expect("ASSERT: bounded Container publication bytes cannot overflow");
-        for range in ranges {
-            self.classify_range_read(temporary_name, range.offset(), range.length());
-            self.range_reads.fetch_add(1, Ordering::Relaxed);
-            self.range_read_bytes.fetch_add(
-                u64::try_from(range.length()).expect("ASSERT: sample length fits u64"),
-                Ordering::Relaxed,
-            );
-        }
-        self.writes.fetch_add(3, Ordering::Relaxed);
-        self.write_bytes
-            .fetch_add(durable_write_bytes, Ordering::Relaxed);
-        self.nonsequential_writes.fetch_add(1, Ordering::Relaxed);
+    fn record_owned_publication(&self, sealed_bytes: usize) {
+        // Logical operations, like write_at above. The ring counters also
+        // include any short-write continuations submitted by the worker.
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.write_bytes.fetch_add(
+            u64::try_from(sealed_bytes).expect("ASSERT: format-v1 Container length fits u64"),
+            Ordering::Relaxed,
+        );
     }
 }
 
 impl StorageIo for TelemetryStorageIo {
+    fn open_independent<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> io::Result<fastdup_store::IndependentObject<'a>> {
+        let file = self.inner.open_independent(name)?;
+        Ok(fastdup_store::IndependentObject::new(
+            file.logical_len(),
+            move |offset, length| {
+                let bytes = file.read_at(offset, length)?;
+                self.record_range(name, offset, length);
+                Ok(bytes)
+            },
+        ))
+    }
+
     fn read_structure_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.inner.read_structure_at(name, offset, length)
     }
@@ -185,28 +217,37 @@ impl StorageIo for TelemetryStorageIo {
 
     fn write_at(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_at(name, offset, bytes)?;
-        if !self.enabled {
-            return Ok(());
-        }
-        self.telemetry.classify_write(name, offset, bytes.len());
-        self.telemetry.writes.fetch_add(1, Ordering::Relaxed);
-        self.telemetry.write_bytes.fetch_add(
-            u64::try_from(bytes.len()).expect("ASSERT: write length fits u64"),
-            Ordering::Relaxed,
-        );
+        self.record_write(name, offset, bytes.len());
         Ok(())
+    }
+
+    fn create_new_unpublished_image(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.create_new_unpublished_image(name, bytes)?;
+        self.record_write(name, 0, bytes.len());
+        Ok(())
+    }
+
+    fn write_unpublished_at(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_unpublished_at(name, offset, bytes)?;
+        self.record_write(name, offset, bytes.len());
+        Ok(())
+    }
+
+    fn set_len_unpublished(&self, name: &str, length: u64) -> io::Result<()> {
+        self.inner.set_len_unpublished(name, length)
     }
 
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let bytes = self.inner.read(name)?;
-        if !self.enabled {
-            return Ok(bytes);
+        self.record_whole_read(bytes.len());
+        Ok(bytes)
+    }
+
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
+        let bytes = self.inner.read_bounded(name, maximum)?;
+        if let Some(bytes) = &bytes {
+            self.record_whole_read(bytes.len());
         }
-        self.telemetry.whole_reads.fetch_add(1, Ordering::Relaxed);
-        self.telemetry.whole_read_bytes.fetch_add(
-            u64::try_from(bytes.len()).expect("ASSERT: whole-object read length fits u64"),
-            Ordering::Relaxed,
-        );
         Ok(bytes)
     }
 
@@ -216,15 +257,13 @@ impl StorageIo for TelemetryStorageIo {
 
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let bytes = self.inner.read_exact_at(name, offset, length)?;
-        if !self.enabled {
-            return Ok(bytes);
-        }
-        self.telemetry.classify_range_read(name, offset, length);
-        self.telemetry.range_reads.fetch_add(1, Ordering::Relaxed);
-        self.telemetry.range_read_bytes.fetch_add(
-            u64::try_from(length).expect("ASSERT: range-read length fits u64"),
-            Ordering::Relaxed,
-        );
+        self.record_range(name, offset, length);
+        Ok(bytes)
+    }
+
+    fn read_record_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.inner.read_record_at(name, offset, length)?;
+        self.record_range(name, offset, length);
         Ok(bytes)
     }
 
@@ -257,11 +296,9 @@ impl StorageIo for TelemetryStorageIo {
         publication: OwnedContainerPublication,
     ) -> Result<VerifiedContainerPublication, StoreError> {
         let sealed_bytes = publication.sealed_len();
-        let temporary_name = publication.temporary_name().to_owned();
         let verified = self.inner.publish_owned_container(publication)?;
         if self.enabled {
-            self.telemetry
-                .record_owned_publication(&temporary_name, sealed_bytes);
+            self.telemetry.record_owned_publication(sealed_bytes);
         }
         Ok(verified)
     }
@@ -290,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn adapter_records_sampled_owned_container_publication() {
+    fn adapter_records_one_owned_write_and_no_publication_reads() {
         let root =
             std::env::temp_dir().join(format!("fastdup-telemetry-owned-{}", std::process::id()));
         std::fs::create_dir(&root).expect("create unique test root");
@@ -321,23 +358,27 @@ mod tests {
             storage.telemetry.whole_read_bytes.load(Ordering::Relaxed),
             0
         );
-        assert_eq!(storage.telemetry.range_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(storage.telemetry.range_reads.load(Ordering::Relaxed), 0);
         assert_eq!(
             storage.telemetry.range_read_bytes.load(Ordering::Relaxed),
-            u64::try_from(HEADER_BYTES * 3).expect("sample bytes fit u64")
+            0
         );
-        assert_eq!(storage.telemetry.writes.load(Ordering::Relaxed), 3);
+        assert_eq!(storage.telemetry.writes.load(Ordering::Relaxed), 1);
         assert_eq!(
             storage.telemetry.write_bytes.load(Ordering::Relaxed),
             metrics.file_bytes()
-                + u64::try_from(HEADER_BYTES).expect("format Header length fits u64")
         );
         assert_eq!(
             storage
                 .telemetry
                 .nonsequential_writes
                 .load(Ordering::Relaxed),
-            1
+            0
+        );
+        assert_eq!(status.direct_publication_writes(), 1);
+        assert_eq!(
+            status.direct_publication_write_bytes(),
+            metrics.file_bytes()
         );
 
         drop(repository);

@@ -1,16 +1,10 @@
 //! Complete container-image decoding and publication/content evidence. All payloads are verified.
 use super::adaptive::PreparedEncodedRecord;
-use super::dependent::{
-    DependentRecord, ZstdPrefixDependency, is_dependent_codec, is_zstd_prefix_codec,
-};
-use super::envelope::{
-    ContainerHeader, IndexEntry, calculate_container_commitment, decode_footer, decode_index,
-    validate_container_file_length,
-};
-use super::payload::VerifiedChunkPayload;
-use super::records::{
-    DecodedEncodingRecord, EncodingCodec, RawRecord, decode_encoding_record, verify_encoding_record,
-};
+use super::dependent::{ValidatedDependentRecord, ZstdPrefixDependency, is_dependent_codec};
+use super::directory::RecordDirectory;
+use super::envelope::{ContainerHeader, verify_index};
+use super::records::{RawRecord, decode_encoding_record_mode};
+use super::recovery::SealedContainerDescriptor;
 use super::summary::{ContainerIntrinsicSummary, IntrinsicSummaryAccumulator};
 use super::{
     ChunkId, FOOTER_BYTES_USIZE, FormatError, HEADER_BYTES, RAW_CODEC, RECORD_HEADER_BYTES,
@@ -162,6 +156,32 @@ impl VerifiedContainerPublication {
     }
 }
 
+/// The same payload check applies to ordinary decode and to a scrub of
+/// structurally authenticated bytes. A dependency is checked before resolution.
+pub(super) fn verify_payload(
+    encoded: &[u8],
+    resolve: &mut Option<&mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>>,
+    records: &mut Option<&mut Vec<RawRecord>>,
+) -> Result<(), FormatError> {
+    if encoded.len() >= 14 && is_dependent_codec(get_u16(encoded, 12)) {
+        let validated = ValidatedDependentRecord::new(encoded)?;
+        let resolver = resolve
+            .as_deref_mut()
+            .ok_or(FormatError::DependentBaseRequired)?;
+        let base = resolver(validated.dependency)?;
+        let record = validated.decode(&base)?;
+        if let Some(output) = records.as_mut() {
+            output.push(record);
+        }
+    } else {
+        let chunks = decode_encoding_record_mode(encoded, records.is_some(), None)?;
+        if let Some(output) = records.as_mut() {
+            output.extend(chunks);
+        }
+    }
+    Ok(())
+}
+
 impl SealedContainer {
     /// Fully validates and decodes one sealed container image.
     ///
@@ -179,12 +199,11 @@ impl SealedContainer {
     /// # Errors
     ///
     /// Returns the same integrity error as [`Self::decode`].
-    #[allow(clippy::too_many_lines)]
     pub fn decode_with_hash_workers(
         bytes: &[u8],
-        permitted_workers: NonZeroUsize,
+        _permitted_workers: NonZeroUsize,
     ) -> Result<Self, FormatError> {
-        Self::decode_with_resolver(bytes, permitted_workers, None)
+        Self::decode_with_resolver(bytes, None)
     }
 
     /// Fully validates a sealed Container and resolves dependent-codec Bases through
@@ -202,184 +221,29 @@ impl SealedContainer {
         bytes: &[u8],
         resolve: &mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>,
     ) -> Result<Self, FormatError> {
-        Self::decode_with_resolver(bytes, NonZeroUsize::MIN, Some(resolve))
+        Self::decode_with_resolver(bytes, Some(resolve))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn decode_with_resolver(
         bytes: &[u8],
-        _permitted_workers: NonZeroUsize,
-        mut resolve: Option<&mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>>,
+        resolve: Option<&mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>>,
     ) -> Result<Self, FormatError> {
-        validate_container_file_length(bytes.len())?;
-        let footer_offset = bytes
-            .len()
-            .checked_sub(FOOTER_BYTES_USIZE)
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        let footer = decode_footer(&bytes[footer_offset..])?;
-        let (header, expected_intrinsic_summary) =
-            ContainerHeader::decode_with_summary(&bytes[..HEADER_BYTES])?;
-        if header.container_id != footer.container_id
-            || header.container_generation != footer.container_generation
-            || header.layout != footer.layout
-            || expected_intrinsic_summary != footer.intrinsic_summary
-            || usize::try_from(header.layout.footer_offset) != Ok(footer_offset)
-            || usize::try_from(header.layout.file_length) != Ok(bytes.len())
-        {
-            return Err(FormatError::HeaderFooterMismatch);
-        }
-        let index_offset = usize::try_from(header.layout.index_offset)
-            .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let index_length = usize::try_from(header.layout.index_length)
-            .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let index_end = index_offset
-            .checked_add(index_length)
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        if index_end > footer_offset {
-            return Err(FormatError::InvalidContainerLayout);
-        }
-
-        let record_capacity = usize::try_from(header.layout.record_count)
-            .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let mut records = Vec::with_capacity(record_capacity);
-        let mut expected_entries = Vec::with_capacity(record_capacity);
-        let mut locations = Vec::with_capacity(record_capacity);
-        let mut raw_locations = Vec::with_capacity(record_capacity);
-        let mut raw_record_count = 0_usize;
-        let mut zstd_record_count = 0_usize;
-        let mut zstd_prefix_record_count = 0_usize;
-        let mut sparse_xor_record_count = 0_usize;
-        let mut intrinsic_summary =
-            IntrinsicSummaryAccumulator::with_record_capacity(record_capacity)?;
-        let mut cursor = HEADER_BYTES;
-        for _ in 0..header.layout.record_count {
-            let fixed_end = cursor
-                .checked_add(RECORD_HEADER_BYTES)
-                .ok_or(FormatError::ArithmeticOverflow)?;
-            if fixed_end > index_offset {
-                return Err(FormatError::InvalidContainerLayout);
-            }
-            let record_length = usize::try_from(get_u32(bytes, cursor + 32))
-                .map_err(|_| FormatError::ArithmeticOverflow)?;
-            let end = cursor
-                .checked_add(record_length)
-                .ok_or(FormatError::ArithmeticOverflow)?;
-            if end > index_offset {
-                return Err(FormatError::InvalidContainerLayout);
-            }
-            let encoded = &bytes[cursor..end];
-            intrinsic_summary.observe_encoded_record(encoded)?;
-            let decoded = if encoded.len() >= 14 && is_dependent_codec(get_u16(encoded, 12)) {
-                let codec = get_u16(encoded, 12);
-                let dependency = DependentRecord::dependency(encoded)?;
-                let resolver = resolve
-                    .as_deref_mut()
-                    .ok_or(FormatError::DependentBaseRequired)?;
-                let base = resolver(dependency)?;
-                let record = DependentRecord::decode(encoded, &base)?;
-                DecodedEncodingRecord {
-                    codec: if is_zstd_prefix_codec(codec) {
-                        EncodingCodec::ZstdPrefix
-                    } else {
-                        EncodingCodec::SparseXor
-                    },
-                    logical_bytes: u64::try_from(record.payload().len())
-                        .map_err(|_| FormatError::ArithmeticOverflow)?,
-                    chunks: vec![record],
-                }
-            } else {
-                decode_encoding_record(encoded)?
-            };
-            let index_entries = IndexEntry::from_encoded_record(
-                encoded,
-                u64::try_from(cursor).map_err(|_| FormatError::ArithmeticOverflow)?,
-            )?;
-            for index_entry in &index_entries {
-                locations.push(VerifiedChunkLocation {
-                    chunk_id: index_entry.chunk_id,
-                    logical_length: index_entry.logical_length,
-                    container_id: header.container_id,
-                    container_generation: header.container_generation,
-                    record_offset: index_entry.record_offset,
-                    record_length: index_entry.record_length,
-                    chunk_ordinal: index_entry.chunk_ordinal,
-                    decoded_offset: index_entry.decoded_offset,
-                    codec_id: index_entry.codec_id,
-                    dependency_id: index_entry.dependency_id,
-                    record_crc32c: index_entry.record_crc32c,
-                    record_decoded_length: index_entry.record_decoded_length,
-                    record_payload_length: index_entry.record_payload_length,
-                });
-            }
-            match decoded.codec {
-                EncodingCodec::Raw => {
-                    raw_record_count = raw_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                    let index_entry = index_entries.first().ok_or(FormatError::InvalidRawRecord)?;
-                    raw_locations.push(VerifiedRawLocation {
-                        chunk_id: index_entry.chunk_id,
-                        logical_length: index_entry.logical_length,
-                        container_id: header.container_id,
-                        container_generation: header.container_generation,
-                        record_offset: index_entry.record_offset,
-                        record_length: index_entry.record_length,
-                        record_crc32c: index_entry.record_crc32c,
-                    });
-                }
-                EncodingCodec::Zstd => {
-                    zstd_record_count = zstd_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-                EncodingCodec::ZstdPrefix => {
-                    zstd_prefix_record_count = zstd_prefix_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-                EncodingCodec::SparseXor => {
-                    sparse_xor_record_count = sparse_xor_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-            }
-            expected_entries.extend(index_entries);
-            records.extend(decoded.chunks);
-            cursor = end;
-        }
-        if cursor != index_offset {
-            return Err(FormatError::InvalidContainerLayout);
-        }
-        if intrinsic_summary.finish(header.layout)? != expected_intrinsic_summary {
-            return Err(FormatError::ContainerSummaryMismatch);
-        }
-        expected_entries.sort_unstable();
-        let actual_entries = decode_index(
-            &bytes[index_offset..index_end],
-            header.layout.chunk_entry_count,
+        let mut records = Vec::new();
+        let verified = Self::verify_publication(
+            bytes,
+            PublicationContainerProof::RecomputedHash,
+            resolve,
+            Some(&mut records),
         )?;
-        if actual_entries != expected_entries {
-            return Err(FormatError::IndexRecordMismatch);
-        }
-        if bytes[index_end..footer_offset]
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err(FormatError::NonZeroContainerPadding);
-        }
-        let computed_hash = calculate_container_commitment(bytes, &header)?;
-        if computed_hash != footer.container_hash {
-            return Err(FormatError::ContainerHashMismatch);
-        }
         Ok(Self {
-            header,
+            header: verified.header,
             records,
-            locations,
-            raw_locations,
-            raw_record_count,
-            zstd_record_count,
-            zstd_prefix_record_count,
-            sparse_xor_record_count,
+            locations: verified.locations,
+            raw_locations: verified.raw_locations,
+            raw_record_count: verified.raw_record_count,
+            zstd_record_count: verified.zstd_record_count,
+            zstd_prefix_record_count: verified.zstd_prefix_record_count,
+            sparse_xor_record_count: verified.sparse_xor_record_count,
         })
     }
 
@@ -395,12 +259,11 @@ impl SealedContainer {
     ///
     /// Returns the same structural, checksum, index, or content-integrity
     /// errors as [`Self::decode_with_hash_workers`].
-    #[allow(clippy::too_many_lines)]
     pub fn verify_publication_with_hash_workers(
         bytes: &[u8],
         _permitted_workers: NonZeroUsize,
     ) -> Result<VerifiedContainerPublication, FormatError> {
-        Self::verify_publication(bytes, PublicationContainerProof::RecomputedHash, None)
+        Self::verify_publication(bytes, PublicationContainerProof::RecomputedHash, None, None)
     }
 
     /// Fully validates a Container without retaining logical payloads while
@@ -417,6 +280,7 @@ impl SealedContainer {
             bytes,
             PublicationContainerProof::RecomputedHash,
             Some(resolve),
+            None,
         )
     }
 
@@ -446,6 +310,7 @@ impl SealedContainer {
             bytes,
             PublicationContainerProof::ExactWriterImage(writer_image),
             None,
+            None,
         )
     }
 
@@ -454,29 +319,24 @@ impl SealedContainer {
         bytes: &[u8],
         container_proof: PublicationContainerProof<'_>,
         mut resolve: Option<&mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>>,
+        mut records: Option<&mut Vec<RawRecord>>,
     ) -> Result<VerifiedContainerPublication, FormatError> {
         if let PublicationContainerProof::ExactWriterImage(writer_image) = container_proof
             && bytes != writer_image
         {
             return Err(FormatError::WriterImageMismatch);
         }
-        validate_container_file_length(bytes.len())?;
         let footer_offset = bytes
             .len()
             .checked_sub(FOOTER_BYTES_USIZE)
-            .ok_or(FormatError::ArithmeticOverflow)?;
-        let footer = decode_footer(&bytes[footer_offset..])?;
-        let (header, expected_intrinsic_summary) =
-            ContainerHeader::decode_with_summary(&bytes[..HEADER_BYTES])?;
-        if header.container_id != footer.container_id
-            || header.container_generation != footer.container_generation
-            || header.layout != footer.layout
-            || expected_intrinsic_summary != footer.intrinsic_summary
-            || usize::try_from(header.layout.footer_offset) != Ok(footer_offset)
-            || usize::try_from(header.layout.file_length) != Ok(bytes.len())
-        {
-            return Err(FormatError::HeaderFooterMismatch);
-        }
+            .filter(|&offset| offset >= HEADER_BYTES)
+            .ok_or(FormatError::InvalidContainerLength(bytes.len()))?;
+        let (descriptor, expected_intrinsic_summary) = SealedContainerDescriptor::decode_envelope(
+            &bytes[..HEADER_BYTES],
+            &bytes[footer_offset..],
+            bytes.len() as u64,
+        )?;
+        let header = descriptor.header();
         let index_offset = usize::try_from(header.layout.index_offset)
             .map_err(|_| FormatError::ArithmeticOverflow)?;
         let index_length = usize::try_from(header.layout.index_length)
@@ -490,17 +350,14 @@ impl SealedContainer {
 
         let entry_capacity = usize::try_from(header.layout.chunk_entry_count)
             .map_err(|_| FormatError::ArithmeticOverflow)?;
-        let mut expected_entries = Vec::with_capacity(entry_capacity);
-        let mut locations = Vec::with_capacity(entry_capacity);
-        let mut raw_locations = Vec::with_capacity(
-            usize::try_from(header.layout.record_count)
-                .map_err(|_| FormatError::ArithmeticOverflow)?,
-        );
-        let mut logical_bytes = 0_u64;
-        let mut raw_record_count = 0_usize;
-        let mut zstd_record_count = 0_usize;
-        let mut zstd_prefix_record_count = 0_usize;
-        let mut sparse_xor_record_count = 0_usize;
+        if let Some(output) = records.as_mut() {
+            output.reserve(entry_capacity);
+        }
+        let mut directory = RecordDirectory::new(
+            header,
+            matches!(container_proof, PublicationContainerProof::RecomputedHash)
+                .then_some(&bytes[..HEADER_BYTES]),
+        )?;
         let mut intrinsic_summary = IntrinsicSummaryAccumulator::with_record_capacity(
             usize::try_from(header.layout.record_count)
                 .map_err(|_| FormatError::ArithmeticOverflow)?,
@@ -523,84 +380,8 @@ impl SealedContainer {
             }
             let encoded = &bytes[cursor..end];
             intrinsic_summary.observe_encoded_record(encoded)?;
-            let decoded = if encoded.len() >= 14 && is_dependent_codec(get_u16(encoded, 12)) {
-                let codec = get_u16(encoded, 12);
-                let dependency = DependentRecord::dependency(encoded)?;
-                let resolver = resolve
-                    .as_deref_mut()
-                    .ok_or(FormatError::DependentBaseRequired)?;
-                let base = resolver(dependency)?;
-                let record = DependentRecord::decode(encoded, &base)?;
-                DecodedEncodingRecord {
-                    codec: if is_zstd_prefix_codec(codec) {
-                        EncodingCodec::ZstdPrefix
-                    } else {
-                        EncodingCodec::SparseXor
-                    },
-                    logical_bytes: u64::try_from(record.payload().len())
-                        .map_err(|_| FormatError::ArithmeticOverflow)?,
-                    chunks: Vec::new(),
-                }
-            } else {
-                verify_encoding_record(encoded)?
-            };
-            logical_bytes = logical_bytes
-                .checked_add(decoded.logical_bytes)
-                .ok_or(FormatError::ArithmeticOverflow)?;
-            let index_entries = IndexEntry::from_encoded_record(
-                encoded,
-                u64::try_from(cursor).map_err(|_| FormatError::ArithmeticOverflow)?,
-            )?;
-            for index_entry in &index_entries {
-                locations.push(VerifiedChunkLocation {
-                    chunk_id: index_entry.chunk_id,
-                    logical_length: index_entry.logical_length,
-                    container_id: header.container_id,
-                    container_generation: header.container_generation,
-                    record_offset: index_entry.record_offset,
-                    record_length: index_entry.record_length,
-                    chunk_ordinal: index_entry.chunk_ordinal,
-                    decoded_offset: index_entry.decoded_offset,
-                    codec_id: index_entry.codec_id,
-                    dependency_id: index_entry.dependency_id,
-                    record_crc32c: index_entry.record_crc32c,
-                    record_decoded_length: index_entry.record_decoded_length,
-                    record_payload_length: index_entry.record_payload_length,
-                });
-            }
-            match decoded.codec {
-                EncodingCodec::Raw => {
-                    raw_record_count = raw_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                    let index_entry = index_entries.first().ok_or(FormatError::InvalidRawRecord)?;
-                    raw_locations.push(VerifiedRawLocation {
-                        chunk_id: index_entry.chunk_id,
-                        logical_length: index_entry.logical_length,
-                        container_id: header.container_id,
-                        container_generation: header.container_generation,
-                        record_offset: index_entry.record_offset,
-                        record_length: index_entry.record_length,
-                        record_crc32c: index_entry.record_crc32c,
-                    });
-                }
-                EncodingCodec::Zstd => {
-                    zstd_record_count = zstd_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-                EncodingCodec::ZstdPrefix => {
-                    zstd_prefix_record_count = zstd_prefix_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-                EncodingCodec::SparseXor => {
-                    sparse_xor_record_count = sparse_xor_record_count
-                        .checked_add(1)
-                        .ok_or(FormatError::ArithmeticOverflow)?;
-                }
-            }
-            expected_entries.extend(index_entries);
+            verify_payload(encoded, &mut resolve, &mut records)?;
+            directory.append(encoded, cursor as u64)?;
             cursor = end;
         }
         if cursor != index_offset {
@@ -609,36 +390,25 @@ impl SealedContainer {
         if intrinsic_summary.finish(header.layout)? != expected_intrinsic_summary {
             return Err(FormatError::ContainerSummaryMismatch);
         }
-        expected_entries.sort_unstable();
-        let actual_entries = decode_index(
+        directory.entries.sort_unstable();
+        verify_index(
             &bytes[index_offset..index_end],
             header.layout.chunk_entry_count,
+            &directory.entries,
         )?;
-        if actual_entries != expected_entries {
-            return Err(FormatError::IndexRecordMismatch);
-        }
         if bytes[index_end..footer_offset]
             .iter()
             .any(|byte| *byte != 0)
         {
             return Err(FormatError::NonZeroContainerPadding);
         }
-        if let PublicationContainerProof::RecomputedHash = container_proof {
-            let computed_hash = calculate_container_commitment(bytes, &header)?;
-            if computed_hash != footer.container_hash {
-                return Err(FormatError::ContainerHashMismatch);
-            }
+        if let Some(hash) = directory.commitment.take()
+            && hash.finish(&bytes[index_offset..index_end], &bytes[footer_offset..])
+                != descriptor.container_hash()
+        {
+            return Err(FormatError::ContainerHashMismatch);
         }
-        Ok(VerifiedContainerPublication {
-            header,
-            locations,
-            raw_locations,
-            logical_bytes,
-            raw_record_count,
-            zstd_record_count,
-            zstd_prefix_record_count,
-            sparse_xor_record_count,
-        })
+        Ok(directory.into_publication())
     }
 
     /// Returns the worker count used by the structural Container commitment.
@@ -718,16 +488,6 @@ impl SealedContainer {
             .find(|record| record.chunk_id() == chunk_id)
             .map(RawRecord::payload)
     }
-
-    /// Returns shared ownership of one logical Chunk already verified as part
-    /// of this complete immutable Container decode.
-    #[must_use]
-    pub fn verified_chunk(&self, chunk_id: ChunkId) -> Option<VerifiedChunkPayload> {
-        self.records
-            .iter()
-            .find(|record| record.chunk_id() == chunk_id)
-            .map(|record| record.payload.clone())
-    }
 }
 
 impl VerifiedContainerImage {
@@ -745,25 +505,10 @@ impl VerifiedContainerImage {
         })
     }
 
-    /// Owns an image after complete verification with Depth-1 dependent Base
-    /// resolution.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as
-    /// [`SealedContainer::decode_with_dependent_resolver`].
-    pub fn decode_with_dependent_resolver(
-        bytes: Vec<u8>,
-        resolve: &mut dyn FnMut(ZstdPrefixDependency) -> Result<Vec<u8>, FormatError>,
-    ) -> Result<Self, FormatError> {
-        Self::decode_shared_with_dependent_resolver(Arc::new(bytes), resolve)
-    }
-
     /// Owns an image whose backing is already shared with a reader cache.
     ///
-    /// Verification is identical to [`Self::decode_with_dependent_resolver`];
-    /// only the ownership of the incoming bytes differs, which lets a resident
-    /// image be verified without copying it.
+    /// Performs [`SealedContainer::decode_with_dependent_resolver`] without
+    /// copying the resident image.
     ///
     /// # Errors
     ///
@@ -779,11 +524,6 @@ impl VerifiedContainerImage {
     #[must_use]
     pub const fn container(&self) -> &SealedContainer {
         &self.container
-    }
-
-    #[must_use]
-    pub fn into_container(self) -> SealedContainer {
-        self.container
     }
 
     /// Extracts one dependency-free RAW/Zstd Record from this verified image.

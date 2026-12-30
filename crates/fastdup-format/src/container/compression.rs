@@ -2,6 +2,8 @@
 use super::adaptive::PrehashedChunk;
 use super::{FormatError, MAX_DECODED_RECORD_BYTES, ZSTD_LEVEL_V1};
 use std::cell::RefCell;
+use zstd::zstd_safe::is_error_kind;
+use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall;
 
 /// Runtime evidence from the version-1 incompressibility gate.
 ///
@@ -219,11 +221,7 @@ impl AdaptiveEncoderV1 {
                 );
                 Ok(Some(&output[..written]))
             }
-            Err(error)
-                if zstd::zstd_safe::get_error_name(error) == "Destination buffer is too small" =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_error_kind(error, ZSTD_error_dstSize_tooSmall) => Ok(None),
             Err(_) => Err(FormatError::ZstdFailure),
         }
     }
@@ -258,11 +256,7 @@ impl AdaptiveEncoderV1 {
                     Ok(Some(output))
                 }
             }
-            Err(error)
-                if zstd::zstd_safe::get_error_name(error) == "Destination buffer is too small" =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_error_kind(error, ZSTD_error_dstSize_tooSmall) => Ok(None),
             Err(_) => Err(FormatError::ZstdFailure),
         }
     }

@@ -119,7 +119,10 @@ impl StorageUsageTelemetry {
         let physical = self
             .metadata_used_bytes?
             .checked_add(self.data_used_bytes?)?;
-        (physical != 0).then(|| logical as f64 / physical as f64)
+        if physical == 0 {
+            return None;
+        }
+        Some(logical as f64 / physical as f64)
     }
 }
 
@@ -130,15 +133,6 @@ impl StorageUsageTelemetry {
 pub struct IngestReductionTelemetry {
     pub logical_chunk_bytes: u64,
     pub physical_container_bytes: u64,
-}
-
-impl IngestReductionTelemetry {
-    /// Reduction achieved while writing, or none without a written container.
-    #[must_use]
-    pub fn ratio(&self) -> Option<f64> {
-        (self.physical_container_bytes != 0)
-            .then(|| self.logical_chunk_bytes as f64 / self.physical_container_bytes as f64)
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

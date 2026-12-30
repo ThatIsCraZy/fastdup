@@ -1,7 +1,10 @@
-use crate::metadata::{MANIFEST_LEAF_KIND, decode_metadata_object, encode_metadata_object};
+use crate::metadata::{
+    MANIFEST_LEAF_KIND, VerifiedMetadataObject, decode_metadata_object,
+    encode_metadata_object_with_id,
+};
 use crate::{
     ChunkId, MAX_LOGICAL_CHUNK_BYTES, MAX_METADATA_OBJECT_BYTES, METADATA_HEADER_BYTES,
-    MetadataFormatError,
+    MetadataFormatError, MetadataObjectId,
 };
 
 pub const MANIFEST_HEADER_BYTES: usize = 64;
@@ -133,6 +136,15 @@ impl ManifestLeaf {
     ///
     /// Returns an error when the bounded payload or envelope cannot be encoded.
     pub fn encode(&self) -> Result<Vec<u8>, MetadataFormatError> {
+        self.encode_with_id().map(|(bytes, _)| bytes)
+    }
+
+    /// Returns the canonical image and its computed envelope identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and encoding errors as [`Self::encode`].
+    pub fn encode_with_id(&self) -> Result<(Vec<u8>, MetadataObjectId), MetadataFormatError> {
         validate_partition(self.file_length, &self.extents)?;
         let payload_length = payload_length(self.extents.len())?;
         let mut payload = vec![0_u8; payload_length];
@@ -195,7 +207,7 @@ impl ManifestLeaf {
                 .checked_add(extent.logical_length())
                 .ok_or(MetadataFormatError::ArithmeticOverflow)?;
         }
-        encode_metadata_object(MANIFEST_LEAF_KIND, &payload)
+        encode_metadata_object_with_id(MANIFEST_LEAF_KIND, &payload)
     }
 
     /// Fully validates and decodes one `ManifestLeafV1` Metadata Object.
@@ -205,7 +217,18 @@ impl ManifestLeaf {
     /// Returns an envelope, extent, reserved-field, or partition failure.
     pub fn decode(bytes: &[u8]) -> Result<Self, MetadataFormatError> {
         let object = decode_metadata_object(Some(MANIFEST_LEAF_KIND), bytes)?;
-        let payload = object.payload;
+        Self::decode_verified(object)
+    }
+
+    /// Decodes the typed payload of an already verified envelope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different object kind or any payload schema violation.
+    pub fn decode_verified(
+        object: VerifiedMetadataObject<'_>,
+    ) -> Result<Self, MetadataFormatError> {
+        let payload = object.payload_for(MANIFEST_LEAF_KIND)?;
         if payload.len() < MANIFEST_HEADER_BYTES || &payload[0..8] != MANIFEST_MAGIC {
             return Err(MetadataFormatError::InvalidPayload);
         }

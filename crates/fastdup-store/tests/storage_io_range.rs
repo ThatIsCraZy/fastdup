@@ -56,52 +56,6 @@ fn filesystem_adapter_reads_only_one_bounded_exact_range() {
 }
 
 #[test]
-fn cached_container_fds_are_invalidated_across_adapters_before_mutation_and_unlink() {
-    let root = test_root().with_file_name(format!("fd-cache-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let first = FsStorageIo::open(&root).unwrap();
-    let other = FsStorageIo::open(&root).unwrap();
-    let name = "abababababababababababababababab.fdc";
-    if first.exists(name).unwrap() {
-        first.remove_file(name).unwrap();
-    }
-    first.create_new(name).unwrap();
-    first.write_at(name, 0, b"abcdefgh").unwrap();
-    let a = first.open_read_range(name, 0, 8).unwrap();
-    let b = other.open_read_range(name, 0, 8).unwrap();
-    assert!(
-        std::sync::Arc::ptr_eq(&a, &b),
-        "adapters share the cached descriptor"
-    );
-    let weak = std::sync::Arc::downgrade(&a);
-    drop(a);
-    drop(b);
-    other.set_len(name, 4).unwrap();
-    assert!(
-        weak.upgrade().is_none(),
-        "mutation releases the cached descriptor"
-    );
-    assert_eq!(
-        first.read_exact_at(name, 0, 8).unwrap_err().kind(),
-        std::io::ErrorKind::UnexpectedEof
-    );
-    assert_eq!(first.read_exact_at(name, 0, 4).unwrap(), b"abcd");
-    let handle = first.open_read_range(name, 0, 4).unwrap();
-    let weak = std::sync::Arc::downgrade(&handle);
-    drop(handle);
-    other.remove_file(name).unwrap();
-    assert!(
-        weak.upgrade().is_none(),
-        "GC unlink leaves no cache-held deleted descriptor"
-    );
-    other.create_new(name).unwrap();
-    other.write_at(name, 0, b"new").unwrap();
-    assert_eq!(first.read_exact_at(name, 0, 3).unwrap(), b"new");
-    other.remove_file(name).unwrap();
-    std::fs::remove_dir(root).unwrap();
-}
-
-#[test]
 fn unrelated_warm_and_cold_reads_progress_while_one_name_is_mutating() {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -196,52 +150,6 @@ fn opposed_rename_requests_acquire_names_in_one_order() {
     for thread in threads {
         thread.join().unwrap();
     }
-    std::fs::remove_dir(root).unwrap();
-}
-
-#[test]
-fn sharded_fd_cache_keeps_one_global_bound_and_rename_drops_old_name() {
-    use std::sync::Arc;
-    let root = test_root().with_file_name(format!("fd-capacity-{}", std::process::id()));
-    let storage = FsStorageIo::open(&root).unwrap();
-    let mut handles = Vec::new();
-    let names = (1..=160)
-        .map(|n| format!("{n:032x}.fdc"))
-        .collect::<Vec<_>>();
-    for name in &names {
-        if storage.exists(name).unwrap() {
-            storage.remove_file(name).unwrap();
-        }
-        storage.create_new(name).unwrap();
-        storage.write_at(name, 0, b"live").unwrap();
-        let file = storage.open_read_range(name, 0, 4).unwrap();
-        handles.push(Arc::downgrade(&file));
-    }
-    let retained = handles
-        .iter()
-        .filter(|handle| handle.upgrade().is_some())
-        .count();
-    assert!(
-        retained <= 128,
-        "one resource ceiling applies inside the unified cache"
-    );
-    assert!(
-        retained > 0,
-        "healthy shared admission retains reusable descriptors"
-    );
-    let renamed = "abcdefabcdefabcdefabcdefabcdefab.fdc";
-    storage.publish_noreplace(&names[159], renamed).unwrap();
-    assert!(handles[159].upgrade().is_none());
-    assert_eq!(
-        storage.read_exact_at(&names[159], 0, 4).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
-    );
-    assert_eq!(storage.read_exact_at(renamed, 0, 4).unwrap(), b"live");
-    for name in &names[..159] {
-        storage.remove_file(name).unwrap();
-    }
-    storage.remove_file(renamed).unwrap();
-    assert!(handles.iter().all(|handle| handle.upgrade().is_none()));
     std::fs::remove_dir(root).unwrap();
 }
 

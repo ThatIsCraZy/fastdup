@@ -183,7 +183,11 @@ fn gc_image_bad_index_falls_back_but_missing_base_still_fails() {
         .list_names()
         .unwrap()
         .into_iter()
-        .find(|name| name.ends_with(".fdx"))
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
+        })
         .unwrap();
     let bytes = fixture.metadata.read(&run).unwrap();
     let offset = 4096 + 256;
@@ -218,7 +222,11 @@ fn gc_image_exact_storage_read_failure_falls_back_to_scan() {
         .list_names()
         .unwrap()
         .into_iter()
-        .find(|name| name.ends_with(".fdx"))
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
+        })
         .unwrap();
     // Keep the FDIO heads, but cut off the logical file after pinning it.
     // A fresh Leaf read must now fail at the storage boundary.
@@ -417,7 +425,13 @@ fn gc_image_unusable_index_candidates_fall_back_to_verified_scan() {
 fn scrub_batches_repeated_base_index_reads() {
     let fixture = Fixture::new("repeated", 1, 128);
     let before = fixture.reads();
-    fixture.scrub().unwrap();
+    crate::direct_io::READ_BYTES.set(0);
+    let target_bytes = fixture.scrub().unwrap();
+    let physical = crate::direct_io::READ_BYTES.get() as u64;
+    assert!(
+        physical <= target_bytes + 512 * 1024,
+        "128 dependents reread their 64 KiB Base: {physical} physical bytes for {target_bytes}"
+    );
     let reads = fixture.reads() - before;
     eprintln!("Exact reads: {reads}");
     assert!(
@@ -432,10 +446,69 @@ fn scrub_batches_repeated_base_index_reads() {
 }
 
 #[test]
+fn scrub_base_bytes_are_bounded_released_and_bound_to_the_latest_transition() {
+    let fixture = Fixture::new("memo-transitions", 1, 2);
+    let structure = fixture.containers.read_structure(fixture.target).unwrap();
+    let base = fixture.containers.read(fixture.base).unwrap();
+    let entry = ExactIndexEntry::from_verified(base.locations()[0]).unwrap();
+    let key = (entry.chunk_id(), entry.logical_length());
+    let read = || {
+        fixture
+            .containers
+            .read_verified_location_payload(entry)
+            .unwrap()
+            .into_parts()
+            .1
+    };
+    {
+        let index = fixture.indexes.pin_online_generation().unwrap().unwrap();
+        let mut hints = ScrubBaseHints::new(&structure, Some(&index));
+        let slot = hints.slot(key).unwrap();
+        assert!(hints.take_verified(slot).is_none());
+        hints.retained = SCRUB_BASE_BYTES;
+        hints.remember_needed(read());
+        assert!(hints.bases[slot].verified.is_none());
+        hints.retained = 0;
+        hints.remember_needed(read());
+        assert_eq!(hints.retained, key.1 as usize);
+        assert_eq!(
+            hints.take_verified(slot).unwrap(),
+            base.records()[0].payload()
+        );
+        assert_eq!(hints.retained, 0);
+    }
+    fixture
+        .indexes
+        .append_level_zero(
+            ExactIndexProfileId::new([0x93; 32]).unwrap(),
+            vec![ExactIndexEntry::retiring(entry).unwrap()],
+        )
+        .unwrap();
+    let index = fixture.indexes.pin_online_generation().unwrap().unwrap();
+    let mut hints = ScrubBaseHints::new(&structure, Some(&index));
+    let slot = hints.slot(key).unwrap();
+    assert_eq!(
+        index.lookup_transitions_batch(&[key]).unwrap()[0]
+            .candidates()
+            .first(),
+        Some(&ExactIndexEntry::retiring(entry).unwrap())
+    );
+    assert_eq!(hints.candidates[slot], [None, None]);
+    hints.remember_needed(read());
+    assert_eq!(hints.retained, 0);
+}
+
+#[test]
 fn scrub_batches_distinct_base_index_reads() {
     let fixture = Fixture::new("windows", 160, 160);
     let before = fixture.reads();
-    fixture.scrub().unwrap();
+    crate::direct_io::READ_BYTES.set(0);
+    let target_bytes = fixture.scrub().unwrap();
+    let physical = crate::direct_io::READ_BYTES.get() as u64;
+    eprintln!("160 distinct Bases: {physical} physical bytes for {target_bytes} target bytes");
+    // At most 72 KiB per misaligned 64 KiB RAW record, plus the single
+    // envelope, target and bounded Exact overhead.
+    assert!(physical <= target_bytes + 160 * (72 << 10) + (256 << 10));
     let reads = fixture.reads() - before;
     eprintln!("Exact reads: {reads}");
     assert!(
@@ -451,7 +524,7 @@ fn scrub_hint_bound_preserves_overflow_resolution() {
     let index = fixture.indexes.pin_online_generation().unwrap().unwrap();
     let hints = ScrubBaseHints::new(&structure, Some(&index));
     assert_eq!(hints.keys.len(), SCRUB_BASE_HINT_KEYS);
-    assert_eq!(hints.lookups.len(), SCRUB_BASE_HINT_KEYS);
+    assert_eq!(hints.candidates.len(), SCRUB_BASE_HINT_KEYS);
     let before = fixture.reads();
     fixture.scrub().unwrap();
     let reads = fixture.reads() - before;
@@ -482,7 +555,11 @@ fn scrub_corrupt_batch_hint_falls_back_to_verified_data() {
         .list_names()
         .unwrap()
         .into_iter()
-        .find(|name| name.ends_with(".fdx"))
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
+        })
         .unwrap();
     let bytes = fixture.metadata.read(&run).unwrap();
     let offset = 4096 + 256;
@@ -493,7 +570,7 @@ fn scrub_corrupt_batch_hint_falls_back_to_verified_data() {
     let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
     let structure = fixture.containers.read_structure(fixture.target).unwrap();
     let hints = ScrubBaseHints::new(&structure, Some(&index));
-    assert!(hints.lookups.is_empty());
+    assert_eq!(hints.candidates, [] as [BaseCandidates; 0]);
     fixture
         .containers
         .scrub_container(fixture.target, Some(&index))
@@ -565,7 +642,11 @@ fn scrub_fresh_storage_heads_fall_back_without_hiding_missing_base() {
         .list_names()
         .unwrap()
         .into_iter()
-        .find(|name| name.ends_with(".fdx"))
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
+        })
         .unwrap();
     // Simulate media damage to both FDIO heads, bypassing immutable writers.
     let file = std::fs::OpenOptions::new()
@@ -576,10 +657,9 @@ fn scrub_fresh_storage_heads_fall_back_without_hiding_missing_base() {
     file.sync_all().unwrap();
     let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
     let structure = fixture.containers.read_structure(fixture.target).unwrap();
-    assert!(
-        ScrubBaseHints::new(&structure, Some(&index))
-            .lookups
-            .is_empty()
+    assert_eq!(
+        ScrubBaseHints::new(&structure, Some(&index)).candidates,
+        [] as [BaseCandidates; 0]
     );
     fixture
         .containers
@@ -647,6 +727,12 @@ fn scrub_scattered_leaf_read_measurement() {
             .map(|row| row.returned_bytes)
             .sum::<u64>()
     };
+    // A prior demand hit must neither satisfy Independent nor force a
+    // separate FDIO head read per already cached leaf.
+    let warm = index
+        .lookup_transitions_batch(&keys.iter().copied().collect::<Vec<_>>())
+        .unwrap();
+    assert!(warm.iter().all(|entry| !entry.candidates().is_empty()));
     let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
     let before = logical_bytes();
     crate::direct_io::READ_BYTES.set(0);
@@ -661,9 +747,11 @@ fn scrub_scattered_leaf_read_measurement() {
     let batch_physical = crate::direct_io::READ_BYTES.get() as u64;
     let batch_heads = (batch_physical - (logical_bytes() - before)) / 8192;
     assert_eq!(hints.keys.len(), keys.len());
-    assert_eq!(hints.lookups.len(), keys.len());
+    assert_eq!(hints.candidates.len(), keys.len());
     assert!(
-        batch_heads > 0 && batch_heads * 2 < serial_heads,
+        (1..=3).contains(&batch_heads)
+            && batch_heads * 2 < serial_heads
+            && batch_physical > batch_heads * 8192,
         "scattered leaves retain {batch_heads}/{serial_heads} header reads"
     );
     println!(

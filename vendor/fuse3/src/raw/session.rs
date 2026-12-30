@@ -4196,10 +4196,20 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 }
 
 fn receive_buffer(buffer_size: usize) -> Vec<u8> {
-    vec![0_u8; buffer_size]
+    Vec::with_capacity(buffer_size)
 }
 
 const RECEIVE_BUFFER_PREFETCH: usize = 2;
+const RECEIVE_BUFFER_RECYCLE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RETURNED_BUFFERS: usize = 64;
+
+fn recycle_capacity(buffer_size: usize) -> usize {
+    // Payload owners often drop a whole batch together. Keep space for a
+    // burst of returns without eagerly allocating all those buffers. The
+    // two existing spare slots remain available for large negotiated sizes.
+    (RECEIVE_BUFFER_RECYCLE_BYTES / buffer_size.max(1))
+        .clamp(RECEIVE_BUFFER_PREFETCH, MAX_RETURNED_BUFFERS)
+}
 
 struct ReceiveBufferPool {
     returner: SyncSender<Vec<u8>>,
@@ -4209,7 +4219,7 @@ struct ReceiveBufferPool {
 
 impl ReceiveBufferPool {
     fn new(buffer_size: usize) -> Self {
-        let (returner, receiver) = sync_channel(RECEIVE_BUFFER_PREFETCH);
+        let (returner, receiver) = sync_channel(recycle_capacity(buffer_size));
         for _ in 0..RECEIVE_BUFFER_PREFETCH {
             returner
                 .send(receive_buffer(buffer_size))
@@ -4248,21 +4258,54 @@ where
 
 #[cfg(test)]
 mod receive_buffer_tests {
-    use super::{ReceiveBufferPool, receive_buffer};
+    use super::{OwnedRequestPayload, ReceiveBufferPool, receive_buffer, recycle_capacity};
 
     #[test]
-    fn receive_buffer_has_the_complete_initialized_read_range() {
+    fn receive_buffer_reserves_the_read_range_without_exposing_unwritten_bytes() {
         let buffer = receive_buffer(1024 * 1024);
 
-        assert_eq!(buffer.len(), 1024 * 1024);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), 1024 * 1024);
     }
 
     #[test]
-    fn receive_buffer_pool_starts_with_two_initialized_replacements() {
+    fn receive_buffer_pool_starts_with_two_replacements() {
         let pool = ReceiveBufferPool::new(1024 * 1024);
 
-        assert_eq!(pool.take().len(), 1024 * 1024);
-        assert_eq!(pool.take().len(), 1024 * 1024);
+        assert_eq!(pool.take().capacity(), 1024 * 1024);
+        assert_eq!(pool.take().capacity(), 1024 * 1024);
         assert!(pool.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_burst_recycles_only_complete_buffers_after_the_last_owner_drops() {
+        assert_eq!(recycle_capacity(1024 * 1024 + 40), 31);
+        assert_eq!(recycle_capacity(32 * 1024 * 1024), 2);
+        let pool = ReceiveBufferPool::new(8192);
+        let mut batch = Vec::new();
+        for value in 0..70_u8 {
+            let mut buffer = pool.take();
+            buffer.resize(8, value);
+            batch.push(OwnedRequestPayload::from_recyclable_request_buffer(
+                buffer,
+                7,
+                8,
+                pool.returner(),
+            ));
+        }
+        let retained = batch[0].clone();
+        for payload in batch {
+            drop(payload);
+        }
+        assert_eq!(retained.as_bytes(), &[0]);
+        let returned: Vec<_> = pool.receiver.try_iter().collect();
+        assert_eq!(returned.len(), 64);
+        for (i, buffer) in returned.iter().enumerate() {
+            assert_eq!(buffer.len(), 8);
+            assert_eq!(buffer.capacity(), 8192);
+            assert_eq!(usize::from(buffer[7]), i + 1);
+        }
+        drop(retained);
+        assert_eq!(pool.receiver.try_recv().unwrap()[7], 0);
     }
 }

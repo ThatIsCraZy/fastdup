@@ -194,7 +194,12 @@ fn many_independent_container_publishers_share_one_bounded_ring() {
     assert_eq!(status.inflight_bytes(), 0);
     assert!(status.peak_inflight_bytes() <= status.max_inflight_bytes());
     assert_eq!(status.submitted_operations(), status.completed_operations());
-    assert!(status.submitted_operations() >= (PUBLISHERS * 7) as u64);
+    assert_eq!(status.direct_publication_writes(), PUBLISHERS as u64);
+    assert_eq!(
+        status.submitted_operations(),
+        (PUBLISHERS * 4) as u64 + status.root_sync_submissions(),
+        "one write, length fix, file sync and rename per Container, plus directory cohorts"
+    );
 
     drop(storage);
     std::fs::remove_dir_all(root).expect("remove test root");
@@ -242,7 +247,7 @@ fn prepared_container_transfers_owned_image_once_into_the_ring_publisher() {
 }
 
 #[test]
-fn direct_publication_writes_and_samples_reopen_through_direct_reads() {
+fn one_direct_write_without_samples_reopens_through_direct_reads() {
     let root = test_root("direct-publication");
     let config =
         IoUringStorageConfig::default().with_publication_io_mode(PublicationIoMode::Direct);
@@ -262,14 +267,16 @@ fn direct_publication_writes_and_samples_reopen_through_direct_reads() {
 
     let (_, metrics) = repository
         .publish_prepared_adaptive_profiled(prepared)
-        .expect("direct publication and samples succeed");
+        .expect("direct publication succeeds");
     let status = storage.status();
     assert_eq!(status.publication_io_mode(), PublicationIoMode::Direct);
     assert_eq!(
         status.direct_publication_write_bytes(),
-        metrics.file_bytes() + 4_096
+        metrics.file_bytes()
     );
-    assert_eq!(status.direct_publication_sample_bytes(), 3 * 4_096);
+    assert_eq!(status.direct_publication_writes(), 1);
+    assert_eq!(status.submitted_operations(), 5);
+    assert_eq!(status.completed_operations(), 5);
     assert_eq!(status.borrowed_write_copy_bytes(), 0);
 
     drop(repository);
@@ -321,7 +328,8 @@ fn every_publication_size_bypasses_the_linux_page_cache() {
         .expect("large Direct publication succeeds");
     let status = storage.status();
     assert!(status.direct_publication_write_bytes() > DIRECT_PUBLICATION_MIN_BYTES as u64);
-    assert_eq!(status.direct_publication_sample_bytes(), 6 * 4_096);
+    assert_eq!(status.direct_publication_writes(), 2);
+    assert_eq!(status.submitted_operations(), 10);
 
     for name in storage.list_names().unwrap() {
         let output = std::process::Command::new("fincore")
@@ -383,11 +391,9 @@ fn owned_publication_rejected_by_budget_creates_no_temporary_name() {
         error.to_string(),
         "container I/O failed: one io_uring buffer exceeds the in-flight byte limit"
     );
-    assert!(
-        storage
-            .list_names()
-            .expect("list internal names")
-            .is_empty()
+    assert_eq!(
+        storage.list_names().expect("list internal names"),
+        [] as [std::string::String; 0]
     );
     assert_eq!(storage.status().owned_publications_started(), 0);
 

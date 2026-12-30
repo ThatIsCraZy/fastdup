@@ -10,8 +10,9 @@ use fastdup_format::SimilarityBucketKey;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Bits budgeted per distinct Bucket key (~0.8% false positives at k=7).
-const BITS_PER_KEY: u64 = 10;
+/// Use spare budget to avoid false-positive 4 KiB probes. Under pressure
+/// retain the original ten-bit filter before declining a partition.
+const BITS_PER_KEY: [u64; 2] = [16, 10];
 /// Probes per key inside its block.
 const HASHES: u32 = 7;
 /// Block width in bits; one key touches exactly one block (8 words).
@@ -114,15 +115,16 @@ impl BucketPresenceBuilder {
     /// Reserves a filter sized for `distinct_keys`; `None` when the
     /// per-partition cap or the shared budget would be exceeded.
     pub(crate) fn new(distinct_keys: usize, budget: Arc<PresenceBudget>) -> Option<Self> {
-        let blocks = (distinct_keys as u64)
-            .saturating_mul(BITS_PER_KEY)
-            .div_ceil(BLOCK_BITS)
-            .max(1);
-        let bytes = blocks.checked_mul(BLOCK_BITS / 8)?;
-        if bytes > MAX_PRESENCE_BYTES_PER_PARTITION || !budget.reserve(bytes) {
-            return None;
-        }
-        let words = usize::try_from(blocks).ok()?.checked_mul(BLOCK_WORDS)?;
+        let (words, bytes) = BITS_PER_KEY.into_iter().find_map(|bits| {
+            let blocks = (distinct_keys as u64)
+                .saturating_mul(bits)
+                .div_ceil(BLOCK_BITS)
+                .max(1);
+            let bytes = blocks.checked_mul(BLOCK_BITS / 8)?;
+            let words = usize::try_from(blocks).ok()?.checked_mul(BLOCK_WORDS)?;
+            (bytes <= MAX_PRESENCE_BYTES_PER_PARTITION && budget.reserve(bytes))
+                .then_some((words, bytes))
+        })?;
         let mut storage = Vec::new();
         if storage.try_reserve_exact(words).is_err() {
             budget.release(bytes);
@@ -220,6 +222,32 @@ mod tests {
         drop(filter);
         assert_eq!(budget.used_bytes(), 0);
         assert_eq!(budget.live_filters(), 0);
+    }
+
+    #[test]
+    fn extra_precision_uses_only_available_budget_and_falls_back_to_compact_filter() {
+        let compact = PresenceBudget::new(1280);
+        let roomy = PresenceBudget::new(2048);
+        let build = |budget: &Arc<PresenceBudget>| {
+            let mut builder = BucketPresenceBuilder::new(1024, Arc::clone(budget)).unwrap();
+            for n in 0..1024 {
+                builder.insert(key(n));
+            }
+            builder.finish()
+        };
+        let narrow = build(&compact);
+        let wide = build(&roomy);
+        assert_eq!(compact.used_bytes(), 1280);
+        assert_eq!(roomy.used_bytes(), 2048);
+        for n in 0..1024 {
+            assert!(narrow.might_contain(key(n)) && wide.might_contain(key(n)));
+        }
+        let false_hits = |filter: &BucketPresenceFilter| {
+            (1024..65_536)
+                .filter(|&n| filter.might_contain(key(n)))
+                .count()
+        };
+        assert!(false_hits(&wide) * 2 < false_hits(&narrow));
     }
 
     #[test]

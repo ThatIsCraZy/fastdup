@@ -42,7 +42,11 @@ fn metadata_object_count(storage: &MemoryStorageIo) -> usize {
         .list_names()
         .expect("list the Metadata pool")
         .iter()
-        .filter(|name| name.ends_with(".fdm"))
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdm")
+        })
         .count()
 }
 
@@ -87,7 +91,11 @@ fn restaging_rejects_a_damaged_published_header() {
         .list_names()
         .expect("list the Metadata pool")
         .into_iter()
-        .find(|name| name.ends_with(".fdm"))
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdm")
+        })
         .expect("the fixture published one Metadata Object");
     storage
         .write_at(&name, 0, &[0x00])

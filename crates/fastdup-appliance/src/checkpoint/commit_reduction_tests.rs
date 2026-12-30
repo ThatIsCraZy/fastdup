@@ -1,11 +1,14 @@
 //! Exercise the real commit writer against cold, latency-bearing Similarity reads.
 use super::*;
+use fastdup_format::{
+    SIMILARITY_INDEX_ENTRIES_PER_PAGE, SIMILARITY_INDEX_HEADER_BYTES, SIMILARITY_INDEX_PAGE_BYTES,
+};
 use fastdup_posix::NamespaceConfig;
 use fastdup_store::{
     ExactIndexRunRepository, MetadataReadReason, MetadataReadScope, SimilarityIndexRepository,
 };
 use fastdup_testkit::MemoryStorageIo;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
@@ -17,7 +20,7 @@ struct MeasuredIndexIo {
 #[derive(Default)]
 struct ReadMeasurements {
     armed: AtomicBool,
-    overlap_probe: AtomicBool,
+    probe_entry_end: AtomicU64,
     active: AtomicUsize,
     peak: AtomicUsize,
     count: AtomicUsize,
@@ -46,11 +49,13 @@ impl StorageIo for MeasuredIndexIo {
         if measured {
             let active = self.reads.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.reads.peak.fetch_max(active, Ordering::SeqCst);
-            let ordinal = self.reads.count.fetch_add(1, Ordering::SeqCst);
-            if ordinal == 0 && self.reads.overlap_probe.load(Ordering::SeqCst) {
-                // Hold the first cold read until another worker enters. A
-                // bounded timeout makes a serial implementation fail instead
-                // of deadlocking; a 2-ms scheduling race is not the invariant.
+            self.reads.count.fetch_add(1, Ordering::SeqCst);
+            // Workers may all need the same first Bucket page. Coalescing
+            // that read is correct. Wait on one Entry page instead, where
+            // other workers have independent cold reads to issue.
+            if offset < self.reads.probe_entry_end.load(Ordering::SeqCst)
+                && self.reads.probe_entry_end.swap(0, Ordering::SeqCst) != 0
+            {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while self.reads.peak.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
@@ -128,7 +133,13 @@ fn commit_similar_chunks(
         .unwrap();
     let index_io = MeasuredIndexIo::default();
     let exact = ExactIndexRunRepository::new(index_io.clone());
-    let similarity = SimilarityIndexRepository::new(index_io.clone());
+    // This fixture measures concurrent cold I/O. Audit warming or eviction
+    // by an unrelated parallel test can otherwise make all workers converge
+    // on just one outstanding cold page.
+    let similarity = SimilarityIndexRepository::new_with_memory_snapshot(
+        index_io.clone(),
+        fastdup_store::MemoryPressureSnapshot::new(1 << 30, 0, 0),
+    );
     let metadata = MemoryStorageIo::new();
     fastdup_store::MaintenanceRepository::new(
         GenerationRepository::new(metadata.clone(), super::super::checkpoint_policy_set()),
@@ -185,10 +196,14 @@ fn commit_similar_chunks(
     for bytes in &targets {
         writer.push(ChunkId::of(bytes), bytes.clone()).unwrap();
     }
-    index_io
-        .reads
-        .overlap_probe
-        .store(overlap_probe, Ordering::SeqCst);
+    if overlap_probe {
+        let pages = count.div_ceil(SIMILARITY_INDEX_ENTRIES_PER_PAGE);
+        let end = SIMILARITY_INDEX_HEADER_BYTES + pages * SIMILARITY_INDEX_PAGE_BYTES;
+        index_io
+            .reads
+            .probe_entry_end
+            .store(end as u64, Ordering::SeqCst);
+    }
     index_io.reads.armed.store(true, Ordering::SeqCst);
     let start = Instant::now();
     let (_, metrics, _) = writer.finish().unwrap();

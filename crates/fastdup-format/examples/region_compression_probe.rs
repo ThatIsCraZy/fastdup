@@ -1,6 +1,6 @@
 //! Region-size vs level compression probe over logical file samples.
 //!
-//! Usage: region_compression_probe <file> [more files...]
+//! Usage: `region_compression_probe` <file> [more files...]
 //!
 //! For each file, four 64-MiB windows are sampled at spread offsets (the
 //! probed stream is the logical content an ingest region would see). Each
@@ -70,9 +70,9 @@ fn decompress_with(frame: &[u8], output: &mut [u8], dictionary: Option<&[u8]>) -
     ctx.decompress(output, frame).expect("decompress")
 }
 
-fn decompress(frame: &[u8], output: &mut [u8]) -> usize {
-    let mut ctx = zstd::zstd_safe::DCtx::try_create().expect("dctx");
-    ctx.decompress(output, frame).expect("decompress")
+// Four windows and even the worst-case compressed sample fit in u32.
+fn sample_bytes(length: usize) -> f64 {
+    f64::from(u32::try_from(length).expect("sample size fits u32"))
 }
 
 fn sample_windows(path: &PathBuf) -> Vec<u8> {
@@ -84,7 +84,7 @@ fn sample_windows(path: &PathBuf) -> Vec<u8> {
             .saturating_mul(fraction)
             .saturating_div(8)
             .min(len.saturating_sub(WINDOW as u64));
-        let mut buf = vec![0_u8; WINDOW.min(len as usize)];
+        let mut buf = vec![0_u8; WINDOW.min(usize::try_from(len).unwrap_or(usize::MAX))];
         if file.read_exact_at(&mut buf, start).is_ok() {
             data.extend_from_slice(&buf);
         }
@@ -147,15 +147,15 @@ fn main() {
         println!(
             "file={} sampled_MiB={:.0}",
             path.display(),
-            data.len() as f64 / 1048576.0
+            sample_bytes(data.len()) / 1_048_576.0
         );
         for config in &configs {
             let started = Instant::now();
             let mut frames: Vec<Vec<u8>> = Vec::new();
-            let mut out_bytes = 0_u64;
+            let mut out_bytes = 0_usize;
             for piece in data.chunks(config.frame) {
                 let frame = compress(piece, config.level, config.window_log);
-                out_bytes += frame.len() as u64;
+                out_bytes += frame.len();
                 frames.push(frame);
             }
             let comp_s = started.elapsed().as_secs_f64();
@@ -164,7 +164,7 @@ fn main() {
             let mut scratch = vec![0_u8; config.frame];
             let mut restored = 0_u64;
             for frame in &frames {
-                restored += decompress(frame, &mut scratch) as u64;
+                restored += decompress_with(frame, &mut scratch, None) as u64;
             }
             let decomp_s = started.elapsed().as_secs_f64();
             assert_eq!(restored, data.len() as u64);
@@ -176,89 +176,93 @@ fn main() {
                 .or_else(|| frames.last())
                 .expect("at least one frame");
             let started = Instant::now();
-            let n = decompress(tail_frame, &mut scratch);
+            let n = decompress_with(tail_frame, &mut scratch, None);
             let extract_ms = started.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "  {:24} out_MiB={:9.2} ratio={:5.1}% comp_MiB_s={:8.0} decomp_MiB_s={:8.0} tail_extract_ms={:7.2} (frame_decoded_MiB={:.1})",
                 config.label,
-                out_bytes as f64 / 1048576.0,
-                100.0 * out_bytes as f64 / data.len() as f64,
-                data.len() as f64 / 1048576.0 / comp_s,
-                data.len() as f64 / 1048576.0 / decomp_s,
+                sample_bytes(out_bytes) / 1_048_576.0,
+                100.0 * sample_bytes(out_bytes) / sample_bytes(data.len()),
+                sample_bytes(data.len()) / 1_048_576.0 / comp_s,
+                sample_bytes(data.len()) / 1_048_576.0 / decomp_s,
                 extract_ms,
-                n as f64 / 1048576.0,
+                sample_bytes(n) / 1_048_576.0,
             );
         }
-        // Dictionary variants on the held-out windows: the dictionary is
-        // trained only on the first sampled window, then every remaining
-        // 512-KiB frame is compressed against it (or against its raw
-        // predecessor as a prefix). Both keep single-frame random access;
-        // the prefix variant additionally needs the predecessor frame.
-        if data.len() > WINDOW {
-            let (train, eval) = data.split_at(WINDOW);
-            let samples: Vec<&[u8]> = train.chunks(FRAME_512K).collect();
-            let dict = zstd::dict::from_samples(&samples, 112 * 1024).expect("train dict");
-            for (label, use_dict, use_prefix) in [
-                ("512K L3 train-dict112K", true, false),
-                ("512K L3 prev-prefix", false, true),
-            ] {
-                let started = Instant::now();
-                let mut frames: Vec<Vec<u8>> = Vec::new();
-                let mut out_bytes = 0_u64;
-                let mut previous: Option<&[u8]> = None;
-                for piece in eval.chunks(FRAME_512K) {
-                    let frame = compress_with(
-                        piece,
-                        3,
-                        Some(19),
-                        use_dict.then_some(dict.as_slice()),
-                        use_prefix.then_some(()).and(previous),
-                    );
-                    out_bytes += frame.len() as u64;
-                    frames.push(frame);
-                    previous = Some(piece);
-                }
-                let comp_s = started.elapsed().as_secs_f64();
-                let started = Instant::now();
-                let mut scratch = vec![0_u8; FRAME_512K];
-                let mut restored = 0_u64;
-                let pieces: Vec<&[u8]> = eval.chunks(FRAME_512K).collect();
-                for (i, frame) in frames.iter().enumerate() {
-                    let dict_arg = if use_prefix && i > 0 {
-                        Some(pieces[i - 1])
-                    } else if use_dict {
-                        Some(dict.as_slice())
-                    } else {
-                        None
-                    };
-                    // zstd treats a raw prefix as dictionary content for
-                    // decoding purposes in this probe accounting.
-                    restored += decompress_with(frame, &mut scratch, dict_arg) as u64;
-                }
-                let decomp_s = started.elapsed().as_secs_f64();
-                assert_eq!(restored, eval.len() as u64);
-                println!(
-                    "  {:24} out_MiB={:9.2} ratio={:5.1}% comp_MiB_s={:8.0} decomp_MiB_s={:8.0} (eval_MiB={:.0}, dict_KiB={:.0})",
-                    label,
-                    out_bytes as f64 / 1048576.0,
-                    100.0 * out_bytes as f64 / eval.len() as f64,
-                    eval.len() as f64 / 1048576.0 / comp_s,
-                    eval.len() as f64 / 1048576.0 / decomp_s,
-                    eval.len() as f64 / 1048576.0,
-                    dict.len() as f64 / 1024.0,
-                );
-            }
-            // Held-out baseline for a fair dictionary comparison.
-            let mut out_bytes = 0_u64;
+        probe_dictionaries(&data);
+    }
+}
+
+fn probe_dictionaries(data: &[u8]) {
+    // Dictionary variants on the held-out windows: the dictionary is
+    // trained only on the first sampled window, then every remaining
+    // 512-KiB frame is compressed against it (or against its raw
+    // predecessor as a prefix). Both keep single-frame random access;
+    // the prefix variant additionally needs the predecessor frame.
+    if data.len() > WINDOW {
+        let (train, eval) = data.split_at(WINDOW);
+        let samples: Vec<&[u8]> = train.chunks(FRAME_512K).collect();
+        let dict = zstd::dict::from_samples(&samples, 112 * 1024).expect("train dict");
+        for (label, use_dict, use_prefix) in [
+            ("512K L3 train-dict112K", true, false),
+            ("512K L3 prev-prefix", false, true),
+        ] {
+            let started = Instant::now();
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut out_bytes = 0_usize;
+            let mut previous: Option<&[u8]> = None;
             for piece in eval.chunks(FRAME_512K) {
-                out_bytes += compress(piece, 3, Some(19)).len() as u64;
+                let frame = compress_with(
+                    piece,
+                    3,
+                    Some(19),
+                    use_dict.then_some(dict.as_slice()),
+                    use_prefix.then_some(()).and(previous),
+                );
+                out_bytes += frame.len();
+                frames.push(frame);
+                previous = Some(piece);
             }
+            let comp_s = started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            let mut scratch = vec![0_u8; FRAME_512K];
+            let mut restored = 0_u64;
+            let pieces: Vec<&[u8]> = eval.chunks(FRAME_512K).collect();
+            for (i, frame) in frames.iter().enumerate() {
+                let dict_arg = if use_prefix && i > 0 {
+                    Some(pieces[i - 1])
+                } else if use_dict {
+                    Some(dict.as_slice())
+                } else {
+                    None
+                };
+                // zstd treats a raw prefix as dictionary content for
+                // decoding purposes in this probe accounting.
+                restored += decompress_with(frame, &mut scratch, dict_arg) as u64;
+            }
+            let decomp_s = started.elapsed().as_secs_f64();
+            assert_eq!(restored, eval.len() as u64);
             println!(
-                "  {:24} out_MiB={:9.2} ratio={:5.1}% (held-out baseline)",
-                "512K L3 held-out",
-                out_bytes as f64 / 1048576.0,
-                100.0 * out_bytes as f64 / eval.len() as f64,
+                "  {:24} out_MiB={:9.2} ratio={:5.1}% comp_MiB_s={:8.0} decomp_MiB_s={:8.0} (eval_MiB={:.0}, dict_KiB={:.0})",
+                label,
+                sample_bytes(out_bytes) / 1_048_576.0,
+                100.0 * sample_bytes(out_bytes) / sample_bytes(eval.len()),
+                sample_bytes(eval.len()) / 1_048_576.0 / comp_s,
+                sample_bytes(eval.len()) / 1_048_576.0 / decomp_s,
+                sample_bytes(eval.len()) / 1_048_576.0,
+                sample_bytes(dict.len()) / 1024.0,
             );
         }
+        // Held-out baseline for a fair dictionary comparison.
+        let mut out_bytes = 0_usize;
+        for piece in eval.chunks(FRAME_512K) {
+            out_bytes += compress(piece, 3, Some(19)).len();
+        }
+        println!(
+            "  {:24} out_MiB={:9.2} ratio={:5.1}% (held-out baseline)",
+            "512K L3 held-out",
+            sample_bytes(out_bytes) / 1_048_576.0,
+            100.0 * sample_bytes(out_bytes) / sample_bytes(eval.len()),
+        );
     }
 }

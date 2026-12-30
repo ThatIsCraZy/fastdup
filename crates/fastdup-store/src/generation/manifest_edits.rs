@@ -8,7 +8,7 @@ use crate::manifest_tree::{
     rewrite_manifest_tree_range_successor, splice_manifest_tree, truncate_manifest_tree,
 };
 use fastdup_format::{
-    ManifestExtent, ManifestInnerNode, MetadataObjectId, MetadataObjectKind, metadata_object_kind,
+    ManifestExtent, ManifestInnerNode, MetadataObjectId, MetadataObjectKind, VerifiedMetadataObject,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -171,10 +171,12 @@ impl<I: StorageIo> GenerationRepository<I> {
                     }
                 } else if visited.insert(id) {
                     pending.push((id, true));
-                    match metadata_object_kind(encoded).map_err(ManifestTreeError::from)? {
+                    let object =
+                        VerifiedMetadataObject::decode(encoded).map_err(ManifestTreeError::from)?;
+                    match object.kind() {
                         MetadataObjectKind::ManifestLeaf => {}
                         MetadataObjectKind::ManifestInnerNode => {
-                            let node = ManifestInnerNode::decode(encoded)
+                            let node = ManifestInnerNode::decode_verified(object)
                                 .map_err(ManifestTreeError::from)?;
                             pending.extend(
                                 node.children()

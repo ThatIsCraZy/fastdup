@@ -1,5 +1,7 @@
 //! glibc free-arena reclamation, sampled off the storage/cache hot paths.
 //! Qualification: docs/benchmarks/allocator-reclaim-2026-09-12.md.
+use crate::MemoryPressureSnapshot;
+use crate::cache_budget::{anticipate_peer_memory, cache_growth_watermark, cache_memory_reserve};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -38,6 +40,15 @@ impl AllocatorReclaimer {
     /// # Errors
     /// Returns thread creation failure or an already-running owner.
     pub fn start() -> std::io::Result<Self> {
+        Self::start_with_peer_demand(|_| 0)
+    }
+
+    /// Also sample expected growth of another service on this host. The
+    /// callback runs on this worker, outside cache and allocator locks. It
+    /// receives the effective memory limit and returns additional bytes.
+    /// # Errors
+    /// Returns thread creation failure or an already-running owner.
+    pub fn start_with_peer_demand(peer_demand: fn(u64) -> u64) -> std::io::Result<Self> {
         if RUNNING.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -48,39 +59,7 @@ impl AllocatorReclaimer {
         let signal = Arc::clone(&stop);
         let worker = std::thread::Builder::new()
             .name("allocator-reclaim".into())
-            .spawn(move || {
-                let mut last_trim: Option<(Instant, Duration)> = None;
-                while !signal.load(Ordering::Acquire) {
-                    let started = Instant::now();
-                    if let Some(mut status) = observe() {
-                        let previous = allocator_memory_status().unwrap_or_default();
-                        status.trim_attempts = previous.trim_attempts;
-                        status.last_trim_micros = previous.last_trim_micros;
-                        let pressure = crate::MemoryPressureSnapshot::read_system().ok();
-                        let reserve = pressure.map(|p| {
-                            crate::cache_budget::cache_memory_reserve(p.effective_limit_bytes())
-                        });
-                        let ready =
-                            last_trim.is_none_or(|(at, cost)| at.elapsed() >= cooldown(cost));
-                        if ready && reserve.is_some_and(|reserve| should_reclaim(status, reserve)) {
-                            let at = Instant::now();
-                            reclaim();
-                            let cost = at.elapsed();
-                            last_trim = Some((Instant::now(), cost));
-                            status = observe().unwrap_or(status);
-                            status.trim_attempts = previous.trim_attempts.saturating_add(1);
-                            status.last_trim_micros =
-                                u64::try_from(cost.as_micros()).unwrap_or(u64::MAX);
-                        }
-                        if let Ok(mut latest) = STATUS.lock() {
-                            *latest = Some(status);
-                        }
-                    }
-                    // Probe/trim cost stretches the next interval: housekeeping does
-                    // not busy-loop under allocator contention or memory pressure.
-                    std::thread::park_timeout(cooldown(started.elapsed()));
-                }
-            });
+            .spawn(move || run(&signal, peer_demand));
         match worker {
             Ok(worker) => Ok(Self {
                 stop,
@@ -103,6 +82,105 @@ impl Drop for AllocatorReclaimer {
         RUNNING.store(false, Ordering::Release);
     }
 }
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+fn run(stop: &AtomicBool, peer_demand: fn(u64) -> u64) {
+    let mut last = Instant::now();
+    let mut regular = Duration::ZERO;
+    let mut earliest = Duration::ZERO;
+    let mut had_forecast = false;
+    while !stop.load(Ordering::Acquire) {
+        let pressure = MemoryPressureSnapshot::read_system().ok();
+        let pending = pressure.map_or(0, |p| {
+            let limit = p.effective_limit_bytes();
+            peer_demand(limit).min(limit / 3)
+        });
+        if pending > 0 || had_forecast {
+            anticipate_peer_memory(pressure, pending);
+            had_forecast = pending > 0;
+        }
+        let near_reserve = pressure.is_some_and(|p| {
+            p.available_bytes()
+                <= cache_growth_watermark(p.effective_limit_bytes()).saturating_add(pending)
+        });
+        // Continue sampling demand even while an expensive arena walk is
+        // cooling down. Spurious wakeups cannot bypass the backoff.
+        if last.elapsed() >= earliest && (near_reserve || last.elapsed() >= regular) {
+            let started = Instant::now();
+            let threshold = pressure.map_or(0, |p| reclaim_threshold(p, pending));
+            let outcome = probe(threshold);
+            let cost = started.elapsed();
+            last = Instant::now();
+            regular = cooldown(cost);
+            earliest = pressure_cooldown(cost, outcome);
+        }
+        std::thread::park_timeout(CHECK_INTERVAL);
+    }
+    if had_forecast {
+        anticipate_peer_memory(None, 0);
+    }
+}
+
+fn reclaim_threshold(pressure: MemoryPressureSnapshot, pending: u64) -> u64 {
+    let reserve = cache_memory_reserve(pressure.effective_limit_bytes());
+    // Let planned evictions accumulate for a single useful trim. Under real
+    // pressure, do not delay reclaim waiting for a forecast to materialize.
+    if pressure.available_bytes() <= reserve {
+        return reserve;
+    }
+    reserve.max(
+        reserve
+            .saturating_add(pending)
+            .saturating_sub(pressure.available_bytes()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Probe {
+    Sampled,
+    Reclaimed,
+    BackOff,
+}
+
+fn probe(reserve: u64) -> Probe {
+    let Some(mut status) = observe() else {
+        return Probe::BackOff;
+    };
+    let previous = allocator_memory_status().unwrap_or_default();
+    status.trim_attempts = previous.trim_attempts;
+    status.last_trim_micros = previous.last_trim_micros;
+    let mut outcome = Probe::Sampled;
+    if should_reclaim(status, reserve) {
+        let before = status.anonymous_resident_bytes;
+        let at = Instant::now();
+        reclaim();
+        let cost = at.elapsed();
+        status = observe().unwrap_or(status);
+        status.trim_attempts = previous.trim_attempts.saturating_add(1);
+        status.last_trim_micros = u64::try_from(cost.as_micros()).unwrap_or(u64::MAX);
+        // Do not repeatedly lock the arenas if pages could not be returned.
+        outcome = if before.saturating_sub(status.anonymous_resident_bytes) >= reserve.div_ceil(4) {
+            Probe::Reclaimed
+        } else {
+            Probe::BackOff
+        };
+    }
+    if let Ok(mut latest) = STATUS.lock() {
+        *latest = Some(status);
+    }
+    outcome
+}
+
+fn pressure_cooldown(cost: Duration, outcome: Probe) -> Duration {
+    match outcome {
+        Probe::Sampled => CHECK_INTERVAL.max(cost.saturating_mul(100)),
+        // Permit an earlier retry only under pressure and after measurable
+        // relief. Bound successful reclaim work to at most 1/25 of wall time.
+        Probe::Reclaimed => Duration::from_secs(15).max(cost.saturating_mul(25)),
+        Probe::BackOff => cooldown(cost),
+    }
+}
+
 fn cooldown(cost: Duration) -> Duration {
     Duration::from_secs(30).max(cost.saturating_mul(100))
 }
@@ -160,6 +238,33 @@ fn reclaim() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_forecast_batches_trim_only_while_real_pressure_is_low() {
+        let plenty = MemoryPressureSnapshot::new(100_000, 10_000, 0);
+        let scarce = MemoryPressureSnapshot::new(100_000, 7_000, 0);
+        assert_eq!(reclaim_threshold(plenty, 0), 8_000);
+        assert_eq!(reclaim_threshold(plenty, 30_000), 28_000);
+        assert_eq!(reclaim_threshold(scarce, 30_000), 8_000);
+    }
+
+    #[test]
+    fn pressure_shortens_only_cheap_observations_and_effective_reclaim() {
+        let fast = Duration::from_millis(10);
+        let slow = Duration::from_secs(2);
+        assert_eq!(pressure_cooldown(fast, Probe::Sampled), CHECK_INTERVAL);
+        assert_eq!(pressure_cooldown(slow, Probe::Sampled), cooldown(slow));
+        assert_eq!(
+            pressure_cooldown(fast, Probe::Reclaimed),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            pressure_cooldown(slow, Probe::Reclaimed),
+            Duration::from_secs(50)
+        );
+        assert_eq!(pressure_cooldown(fast, Probe::BackOff), cooldown(fast));
+        assert_eq!(pressure_cooldown(slow, Probe::BackOff), cooldown(slow));
+    }
+
     #[test]
     fn reclaim_requires_free_resident_slack_not_just_a_large_heap() {
         let mut state = AllocatorMemoryStatus {

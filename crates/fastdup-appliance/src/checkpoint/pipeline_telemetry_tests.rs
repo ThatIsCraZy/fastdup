@@ -35,13 +35,13 @@ fn pipeline_telemetry_remains_available_while_checkpoint_lock_is_held() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
-    let observed = receive.recv_timeout(Duration::from_millis(400));
+    let sample = receive.recv_timeout(Duration::from_millis(400));
     // Release the actual lock and join both workers even if observation failed.
     drop(lock);
     worker.join().unwrap().unwrap();
     reader.join().unwrap();
     let wait =
-        observed.expect("telemetry must meet the live sampler deadline while checkpoint waits");
+        sample.expect("telemetry must meet the live sampler deadline while checkpoint waits");
     assert_eq!(wait.completed, 0);
     assert!(wait.busy > Duration::ZERO);
     assert!(

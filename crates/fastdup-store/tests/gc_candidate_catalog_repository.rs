@@ -1,8 +1,10 @@
+mod common;
+
+use common::test_root;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use fastdup_format::{
     ContainerId, ContainerIntrinsicSummary, GcCandidateCatalogRow, GcCandidateLivenessEstimate,
@@ -84,7 +86,9 @@ fn corrupt_newest_hint_falls_back_without_failing_the_older_catalog() {
         .publish_rows(2, 11, 6, 1, [seed_row(2, 2, summary)])
         .expect("publish newer catalog");
 
-    let newest = root.join("gc-candidate-catalog-0000000000000002.run");
+    let newest = root
+        .path()
+        .join("gc-candidate-catalog-0000000000000002.run");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -121,12 +125,12 @@ fn empty_newest_generation_prevents_fallback_to_stale_candidates() {
         .expect("recover empty generation")
         .expect("empty generation is present");
     assert_eq!(recovered.descriptor().generation(), 2);
-    assert!(
+    assert_eq!(
         recovered
             .shortlist(GcCandidateSelectionMode::Urgent, 1, 2)
             .expect("empty shortlist succeeds")
-            .rows()
-            .is_empty()
+            .rows(),
+        []
     );
 }
 
@@ -352,7 +356,7 @@ fn second_recovery_reuses_the_process_audit_but_fresh_recovery_reaudits() {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(root.join(&published))
+        .open(root.path().join(&published))
         .expect("open catalog row for fault injection");
     let mut byte = [0_u8; 1];
     file.read_exact_at(&mut byte, 8192 + 4_096 + 40)
@@ -498,9 +502,30 @@ fn retirement_keeps_a_corrupt_greatest_name_and_a_leased_fallback() {
         1,
         "only the unleased generation one retires while the lease and the high-water survive"
     );
-    assert!(!Path::new(&root.join("gc-candidate-catalog-0000000000000001.run")).exists());
-    assert!(Path::new(&root.join("gc-candidate-catalog-0000000000000002.run")).exists());
-    assert!(Path::new(&root.join("gc-candidate-catalog-0000000000000009.run")).exists());
+    assert!(
+        !Path::new(
+            &root
+                .path()
+                .join("gc-candidate-catalog-0000000000000001.run")
+        )
+        .exists()
+    );
+    assert!(
+        Path::new(
+            &root
+                .path()
+                .join("gc-candidate-catalog-0000000000000002.run")
+        )
+        .exists()
+    );
+    assert!(
+        Path::new(
+            &root
+                .path()
+                .join("gc-candidate-catalog-0000000000000009.run")
+        )
+        .exists()
+    );
 
     drop(snapshot);
     assert_eq!(
@@ -510,21 +535,14 @@ fn retirement_keeps_a_corrupt_greatest_name_and_a_leased_fallback() {
         1,
         "the released predecessor retires on the next sweep"
     );
-    assert!(!Path::new(&root.join("gc-candidate-catalog-0000000000000002.run")).exists());
-}
-
-fn test_root(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("test clock follows epoch")
-        .as_nanos();
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!(
-            "gc-candidate-catalog-{name}-{}-{nonce}",
-            std::process::id()
-        ))
+    assert!(
+        !Path::new(
+            &root
+                .path()
+                .join("gc-candidate-catalog-0000000000000002.run")
+        )
+        .exists()
+    );
 }
 
 #[derive(Clone, Debug)]

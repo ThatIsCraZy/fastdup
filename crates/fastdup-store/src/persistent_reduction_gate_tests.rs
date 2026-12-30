@@ -68,27 +68,63 @@ impl StorageIo for ReadCountingStorage {
     }
 }
 
-#[test]
-fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_verify() {
-    let root = std::env::temp_dir().join(format!(
-        "candidate-read-gate-{}-{}",
+fn fixture_root(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "{label}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
-    let storage = ReadCountingStorage::open(&root);
-    let containers = ContainerRepository::new(storage.clone());
-    let mut seed = 71_u64;
-    let base = (0..65536)
+    ))
+}
+
+fn noise(mut seed: u64, length: usize) -> Vec<u8> {
+    (0..length)
         .map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            u8::try_from(seed & 0xff).unwrap()
+            seed.to_le_bytes()[0]
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn read_cache() -> VerifiedReadCache {
+    VerifiedReadCache::new_with_snapshot(
+        VerifiedReadCacheConfig::new(4 * 1024 * 1024, 0, NonZeroUsize::MIN).unwrap(),
+        MemoryPressureSnapshot::new(64 * 1024 * 1024, 32 * 1024 * 1024, 0),
+    )
+    .unwrap()
+}
+
+fn planner_with_hints(
+    storage: ReadCountingStorage,
+    active: &ExactIndexGenerationPin<ReadCountingStorage>,
+    hints: impl IntoIterator<Item = SimilarityIndexEntry>,
+) -> PersistentReductionIndex<ReadCountingStorage> {
+    let similarities = SimilarityIndexRepository::new(storage);
+    let mut stager = similarities.entry_stager(1);
+    for hint in hints {
+        stager.push(hint).unwrap();
+    }
+    let publication = similarities
+        .finish_staged_entries(1, stager, active.run_set().id().unwrap())
+        .unwrap();
+    similarities.activate_staged_family(publication).unwrap();
+    PersistentReductionIndex::new(
+        active,
+        Arc::new(similarities.recover_latest().unwrap().unwrap()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_verify() {
+    let root = fixture_root("candidate-read-gate");
+    let storage = ReadCountingStorage::open(&root);
+    let containers = ContainerRepository::new(storage.clone());
+    let base = noise(71, 65536);
     let container_id = ContainerId::new([0xe9; 16]).unwrap();
     containers.publish_raw(container_id, 1, &[&base]).unwrap();
     let entry =
@@ -99,41 +135,22 @@ fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_ver
         .append_level_zero(ExactIndexProfileId::new([0xe8; 32]).unwrap(), vec![entry])
         .unwrap();
     let active = exact.pin_active_generation().unwrap();
-    let mut seed = 123_u64;
-    let target = (0..65536)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            u8::try_from(seed & 255).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let target = noise(123, 65536);
     // Deliberately misleading acceleration: a perfect Sketch match is not
     // evidence of matching bytes, nor of a useful compression Base.
     let hint = crate::similarity_index_entry_v1(&target).unwrap();
-    let similarities = SimilarityIndexRepository::new(storage.clone());
-    let mut stager = similarities.entry_stager(1);
-    stager
-        .push(
-            SimilarityIndexEntry::new(
-                ChunkId::of(&base),
-                65536,
-                hint.fingerprint_profile(),
-                hint.superfeatures(),
-                hint.sketch(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let publication = similarities
-        .finish_staged_entries(1, stager, active.run_set().id().unwrap())
-        .unwrap();
-    similarities.activate_staged_family(publication).unwrap();
-    let planner = PersistentReductionIndex::new(
+    let planner = planner_with_hints(
+        storage.clone(),
         &active,
-        Arc::new(similarities.recover_latest().unwrap().unwrap()),
-    )
-    .unwrap();
+        [SimilarityIndexEntry::new(
+            ChunkId::of(&base),
+            65536,
+            hint.fingerprint_profile(),
+            hint.superfeatures(),
+            hint.sketch(),
+        )
+        .unwrap()],
+    );
 
     let reads = || *storage.range_reads.lock().unwrap() + *storage.whole_reads.lock().unwrap();
     let plan = |cache| {
@@ -158,11 +175,14 @@ fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_ver
     assert_eq!(planner.status().exploration_reads(), 1);
     assert_eq!(planner.status().backend_base_reads(), 9);
 
-    let cache = VerifiedReadCache::new_with_snapshot(
-        VerifiedReadCacheConfig::new(4 * 1024 * 1024, 0, NonZeroUsize::MIN).unwrap(),
-        MemoryPressureSnapshot::new(64 * 1024 * 1024, 32 * 1024 * 1024, 0),
-    )
-    .unwrap();
+    let cache = read_cache();
+    // A logical writer hit cannot establish physical Base identity. The
+    // first use reads the record. The subsequent trial can reuse that proof
+    // even while the original logical entry still owns the cache slot.
+    cache.admit_writer_chunk(entry.chunk_id(), &[&base]);
+    assert!(cache.peek_contains(entry.chunk_id(), 65536));
+    assert!(!cache.has_verified_location(entry));
+    let before_cold = reads();
     // Demand/Base resolution uses the ordinary path, irrespective of admission.
     let payload = containers
         .find_verified_independent_base_payload_with_index(
@@ -172,6 +192,8 @@ fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_ver
             Some(&cache),
         )
         .unwrap();
+    assert_ne!(reads(), before_cold);
+    assert!(cache.has_verified_location(entry));
     assert_eq!(payload.as_slice(), base);
     let before = reads();
     assert!(matches!(
@@ -187,7 +209,11 @@ fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_ver
         .list_names()
         .unwrap()
         .into_iter()
-        .find(|n| n.ends_with(".fdc"))
+        .find(|n| {
+            std::path::Path::new(n)
+                .extension()
+                .is_some_and(|ext| ext == "fdc")
+        })
         .unwrap();
     storage
         .write_at(&name, entry.location().record_offset(), &[0; 64])
@@ -207,25 +233,10 @@ fn misleading_hints_learn_to_skip_data_reads_but_warm_and_demand_reads_still_ver
 
 #[test]
 fn dense_bases_skip_xor_and_saturated_results_stop_base_loads() {
-    let root = std::env::temp_dir().join(format!(
-        "codec-preselection-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = fixture_root("codec-preselection");
     let storage = ReadCountingStorage::open(&root);
     let containers = ContainerRepository::new(storage.clone());
-    let mut seed = 71_u64;
-    let base_a = (0..65536)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            u8::try_from(seed & 0xff).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let base_a = noise(71, 65536);
     let mut base_b = base_a.clone();
     base_b[40_000] ^= 0x5a;
     let container_id = ContainerId::new([0xe7; 16]).unwrap();
@@ -242,23 +253,14 @@ fn dense_bases_skip_xor_and_saturated_results_stop_base_loads() {
         .append_level_zero(ExactIndexProfileId::new([0xe6; 32]).unwrap(), entries)
         .unwrap();
     let active = exact.pin_active_generation().unwrap();
-    let similarities = SimilarityIndexRepository::new(storage);
-    let mut stager = similarities.entry_stager(1);
-    stager
-        .push(crate::similarity_index_entry_v1(&base_a).unwrap())
-        .unwrap();
-    stager
-        .push(crate::similarity_index_entry_v1(&base_b).unwrap())
-        .unwrap();
-    let publication = similarities
-        .finish_staged_entries(1, stager, active.run_set().id().unwrap())
-        .unwrap();
-    similarities.activate_staged_family(publication).unwrap();
-    let planner = PersistentReductionIndex::new(
+    let planner = planner_with_hints(
+        storage,
         &active,
-        Arc::new(similarities.recover_latest().unwrap().unwrap()),
-    )
-    .unwrap();
+        [
+            crate::similarity_index_entry_v1(&base_a).unwrap(),
+            crate::similarity_index_entry_v1(&base_b).unwrap(),
+        ],
+    );
     let plan = |target: &[u8]| {
         planner
             .plan_chunk_for_publication(&containers, ChunkId::of(target), target)
@@ -295,11 +297,7 @@ fn dense_bases_skip_xor_and_saturated_results_stop_base_loads() {
 
     // Warm-first: with Base B resident, the resident candidate is tried
     // before the Sketch-closer cold Base A, so this plan needs no DATA read.
-    let cache = VerifiedReadCache::new_with_snapshot(
-        VerifiedReadCacheConfig::new(4 * 1024 * 1024, 0, NonZeroUsize::MIN).unwrap(),
-        MemoryPressureSnapshot::new(64 * 1024 * 1024, 32 * 1024 * 1024, 0),
-    )
-    .unwrap();
+    let cache = read_cache();
     let payload = containers
         .find_verified_independent_base_payload_with_index(
             &active,
@@ -320,30 +318,39 @@ fn dense_bases_skip_xor_and_saturated_results_stop_base_loads() {
         before_warm.backend_base_reads()
     );
     assert!(after_warm.warm_base_reuses() > before_warm.warm_base_reuses());
+
+    // Even without a resident cache, eight targets sharing one candidate
+    // resolve its physical Base just once. Keep the original plan order.
+    let workers = NonZeroUsize::new(4).unwrap();
+    let permits = crate::WorkerPermits::new(workers);
+    let targets = [PrehashedChunk::new(ChunkId::of(&sparse), &sparse); 8];
+    let plans =
+        planner.plan_batch_for_publication_cached(&containers, &targets, None, workers, &permits);
+    assert_eq!(plans.len(), targets.len());
+    assert!(
+        plans.iter().all(
+            |(plan, hint)| matches!(plan, PersistentChunkPlan::Dependent(_)) && hint.is_none()
+        )
+    );
+    let after_wave = planner.status();
+    assert_eq!(
+        after_wave.backend_base_reads(),
+        after_warm.backend_base_reads() + 1
+    );
+    assert_eq!(
+        after_wave.warm_base_reuses(),
+        after_warm.warm_base_reuses() + 7
+    );
+    assert_eq!(permits.available(), workers.get());
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn length_free_candidates_reach_flexible_prefix_trials() {
-    let root = std::env::temp_dir().join(format!(
-        "length-band-candidates-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = fixture_root("length-band-candidates");
     let storage = ReadCountingStorage::open(&root);
     let containers = ContainerRepository::new(storage.clone());
-    let mut seed = 71_u64;
-    let stream = (0..106_000)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            u8::try_from(seed & 0xff).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let stream = noise(71, 106_000);
     let base = stream[..65_536].to_vec();
     let container_id = ContainerId::new([0xe5; 16]).unwrap();
     containers.publish_raw(container_id, 1, &[&base]).unwrap();
@@ -355,20 +362,11 @@ fn length_free_candidates_reach_flexible_prefix_trials() {
         .append_level_zero(ExactIndexProfileId::new([0xe4; 32]).unwrap(), vec![entry])
         .unwrap();
     let active = exact.pin_active_generation().unwrap();
-    let similarities = SimilarityIndexRepository::new(storage);
-    let mut stager = similarities.entry_stager(1);
-    stager
-        .push(crate::similarity_index_entry_v1(&base).unwrap())
-        .unwrap();
-    let publication = similarities
-        .finish_staged_entries(1, stager, active.run_set().id().unwrap())
-        .unwrap();
-    similarities.activate_staged_family(publication).unwrap();
-    let planner = PersistentReductionIndex::new(
+    let planner = planner_with_hints(
+        storage,
         &active,
-        Arc::new(similarities.recover_latest().unwrap().unwrap()),
-    )
-    .unwrap();
+        [crate::similarity_index_entry_v1(&base).unwrap()],
+    );
     let plan = |target: &[u8]| {
         planner
             .plan_chunk_for_publication(&containers, ChunkId::of(target), target)

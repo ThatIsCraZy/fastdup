@@ -20,9 +20,7 @@ impl ImmutableGcCandidateCatalog {
         lease: ImmutableFileLease,
         expected: GcCandidateCatalogDescriptor,
     ) -> Result<Self, GcCandidateCatalogStoreError> {
-        let catalog = Self::open_verified(lease, expected)?;
-        audit_source(&catalog.lease, catalog.descriptor)?;
-        Ok(catalog)
+        Self::open_checked(lease, expected, true)
     }
 
     /// Opens a lease whose Header/Footer descriptor matches a prior complete
@@ -33,23 +31,32 @@ impl ImmutableGcCandidateCatalog {
         lease: ImmutableFileLease,
         expected: GcCandidateCatalogDescriptor,
     ) -> Result<Self, GcCandidateCatalogStoreError> {
+        Self::open_checked(lease, expected, false)
+    }
+
+    fn open_checked(
+        lease: ImmutableFileLease,
+        expected: GcCandidateCatalogDescriptor,
+        audit_rows: bool,
+    ) -> Result<Self, GcCandidateCatalogStoreError> {
         let _read_reason =
             crate::MetadataReadScope::enter(crate::MetadataReadReason::GarbageCollection);
         let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
-        let metadata = lease.file().metadata()?;
-        if !metadata.is_file() || lease.logical_len()? != expected.file_length() {
+        let batch = lease.independent_read_batch()?;
+        if batch.logical_len() != expected.file_length() {
             return Err(GcCandidateCatalogStoreError::IdentityMismatch);
         }
 
-        let footer_offset = usize::try_from(expected.footer_offset())
-            .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?;
         let descriptor = GcCandidateCatalogDescriptor::decode(
-            &exact_range(&lease, 0, GC_CANDIDATE_CATALOG_HEADER_BYTES)?,
-            &exact_range(&lease, footer_offset, GC_CANDIDATE_CATALOG_HEADER_BYTES)?,
+            &batch.read_at(0, GC_CANDIDATE_CATALOG_HEADER_BYTES)?,
+            &batch.read_at(expected.footer_offset(), GC_CANDIDATE_CATALOG_HEADER_BYTES)?,
             expected.file_length(),
         )?;
         if descriptor != expected {
             return Err(GcCandidateCatalogStoreError::IdentityMismatch);
+        }
+        if audit_rows {
+            audit_source(&batch, descriptor)?;
         }
         Ok(Self { lease, descriptor })
     }
@@ -98,7 +105,7 @@ impl ImmutableGcCandidateCatalog {
                 .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?
                 * GC_CANDIDATE_CATALOG_ROW_BYTES;
             let bytes = self.lease.read_at(offset, length)?;
-            for row in bytes.chunks_exact(GC_CANDIDATE_CATALOG_ROW_BYTES) {
+            for row in bytes.as_chunks::<GC_CANDIDATE_CATALOG_ROW_BYTES>().0 {
                 visit(self.descriptor.decode_row(ordinal, row)?)?;
                 ordinal += 1;
                 scanned += 1;
@@ -124,7 +131,7 @@ impl ImmutableGcCandidateCatalog {
                 .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?
                 * GC_CANDIDATE_CATALOG_ROW_BYTES;
             let bytes = self.lease.read_at(offset, length)?;
-            for row in bytes.chunks_exact(GC_CANDIDATE_CATALOG_ROW_BYTES) {
+            for row in bytes.as_chunks::<GC_CANDIDATE_CATALOG_ROW_BYTES>().0 {
                 visit(self.descriptor.decode_row(ordinal, row)?)?;
                 ordinal += 1;
             }
@@ -134,7 +141,7 @@ impl ImmutableGcCandidateCatalog {
 }
 
 fn audit_source(
-    lease: &ImmutableFileLease,
+    lease: &crate::IndependentFileReadBatch<'_>,
     descriptor: GcCandidateCatalogDescriptor,
 ) -> Result<(), GcCandidateCatalogStoreError> {
     let mut audit = descriptor.start_audit();
@@ -148,7 +155,7 @@ fn audit_source(
             .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?
             * GC_CANDIDATE_CATALOG_ROW_BYTES;
         let bytes = lease.read_at(offset, length)?;
-        for row in bytes.chunks_exact(GC_CANDIDATE_CATALOG_ROW_BYTES) {
+        for row in bytes.as_chunks::<GC_CANDIDATE_CATALOG_ROW_BYTES>().0 {
             audit.push(row)?;
         }
         ordinal += rows;
@@ -157,11 +164,13 @@ fn audit_source(
     let rows_end = descriptor
         .rows_end()
         .ok_or(GcCandidateCatalogStoreError::IndexCorruption)?;
-    let rows_end =
-        usize::try_from(rows_end).map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?;
-    let footer_offset = usize::try_from(descriptor.footer_offset())
-        .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?;
-    if exact_range(lease, rows_end, footer_offset - rows_end)?
+    let padding = descriptor
+        .footer_offset()
+        .checked_sub(rows_end)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or(GcCandidateCatalogStoreError::IndexCorruption)?;
+    if lease
+        .read_at(rows_end, padding)?
         .iter()
         .any(|byte| *byte != 0)
     {

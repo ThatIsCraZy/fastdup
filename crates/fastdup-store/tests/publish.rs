@@ -13,7 +13,6 @@ struct ReadTrackingStorage {
     inner: FsStorageIo,
     whole_reads: Arc<Mutex<usize>>,
     range_reads: Arc<Mutex<Vec<(u64, usize)>>>,
-    corrupt_sample: Option<usize>,
 }
 
 impl ReadTrackingStorage {
@@ -22,14 +21,6 @@ impl ReadTrackingStorage {
             inner: FsStorageIo::open(root).expect("create tracking storage"),
             whole_reads: Arc::new(Mutex::new(0)),
             range_reads: Arc::new(Mutex::new(Vec::new())),
-            corrupt_sample: None,
-        }
-    }
-
-    fn corrupting_sample(root: &Path, ordinal: usize) -> Self {
-        Self {
-            corrupt_sample: Some(ordinal),
-            ..Self::open(root)
         }
     }
 }
@@ -57,17 +48,8 @@ impl StorageIo for ReadTrackingStorage {
     }
 
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let ordinal = {
-            let mut reads = self.range_reads.lock().expect("range-read lock");
-            let ordinal = reads.len();
-            reads.push((offset, length));
-            ordinal
-        };
-        let mut bytes = self.inner.read_exact_at(name, offset, length)?;
-        if self.corrupt_sample == Some(ordinal) {
-            bytes[0] ^= 0xff;
-        }
-        Ok(bytes)
+        self.range_reads.lock().unwrap().push((offset, length));
+        self.inner.read_exact_at(name, offset, length)
     }
 
     fn list_names(&self) -> io::Result<Vec<String>> {
@@ -103,8 +85,8 @@ fn test_root(name: &str) -> PathBuf {
 }
 
 #[test]
-fn owned_publication_rereads_only_header_middle_and_footer_blocks() {
-    let root = test_root("publish-sampled-reread");
+fn owned_publication_never_rereads_multi_batch_writer_output() {
+    let root = test_root("publish-no-reread");
     if root.exists() {
         std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
     }
@@ -124,59 +106,52 @@ fn owned_publication_rereads_only_header_middle_and_footer_blocks() {
 
     repository
         .publish_raw(id, 1, &chunks)
-        .expect("sampled publication succeeds");
+        .expect("publication succeeds");
 
     assert_eq!(*storage.whole_reads.lock().expect("whole-read lock"), 0);
-    let published = root.join(format!("{}.fdc", "81".repeat(16)));
-    let file_length = usize::try_from(
-        std::fs::metadata(published)
-            .expect("published Container metadata")
-            .len(),
-    )
-    .expect("format-v1 Container length fits usize")
-        - 8192;
-    let middle_offset = (file_length / 2 / HEADER_BYTES) * HEADER_BYTES;
-    assert_eq!(
-        *storage.range_reads.lock().expect("range-read lock"),
-        vec![
-            (0, HEADER_BYTES),
-            (
-                u64::try_from(middle_offset).expect("middle offset fits u64"),
-                HEADER_BYTES,
-            ),
-            (
-                u64::try_from(file_length - HEADER_BYTES).expect("footer offset fits u64"),
-                HEADER_BYTES,
-            ),
-        ]
-    );
-
-    std::fs::remove_dir_all(root).expect("remove only this test repository");
+    assert!(storage.range_reads.lock().unwrap().is_empty());
+    let reopened = ContainerRepository::new(storage.inner);
+    let actual = reopened
+        .read(id)
+        .expect("verify multi-batch image independently");
+    for chunk in chunks {
+        assert_eq!(actual.chunk(ChunkId::of(chunk)), Some(chunk));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn owned_publication_rejects_a_changed_header_middle_or_footer_sample() {
-    for ordinal in 0..3 {
-        let root = test_root(&format!("publish-changed-sample-{ordinal}"));
+fn independent_reader_rejects_damage_to_header_record_or_footer_after_publication() {
+    for region in ["header", "record", "middle", "index", "footer"] {
+        let root = test_root(&format!("publish-corruption-{region}"));
         if root.exists() {
-            std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
+            std::fs::remove_dir_all(&root).unwrap();
         }
-        let storage = ReadTrackingStorage::corrupting_sample(&root, ordinal);
-        let repository = ContainerRepository::new(storage);
-        let payload = vec![u8::try_from(ordinal + 1).expect("ordinal fits u8"); 256 * 1_024];
-        let mut id = [0x82; 16];
-        id[0] = u8::try_from(ordinal + 1).expect("ordinal fits u8");
-
-        assert!(matches!(
-            repository.publish_raw(
-                ContainerId::new(id).expect("fixture Container ID is nonzero"),
-                1,
-                &[payload.as_slice()],
-            ),
-            Err(StoreError::PublishVerificationMismatch)
-        ));
-
-        std::fs::remove_dir_all(root).expect("remove only this test repository");
+        let storage = FsStorageIo::open(&root).unwrap();
+        let repository = ContainerRepository::new(storage.clone());
+        let id = ContainerId::new([0x82; 16]).unwrap();
+        let payload = vec![0x5a; 256 * 1024];
+        repository.publish_raw(id, 1, &[&payload]).unwrap();
+        let name = format!("{}.fdc", "82".repeat(16));
+        let length = storage.object_len(&name).unwrap();
+        let offset = match region {
+            "header" => 0,
+            "record" => HEADER_BYTES as u64,
+            "middle" => length / 2,
+            "index" => length - 2 * HEADER_BYTES as u64,
+            "footer" => length - HEADER_BYTES as u64,
+            _ => unreachable!(),
+        };
+        let byte = storage.read_exact_at(&name, offset, 1).unwrap()[0];
+        storage.write_at(&name, offset, &[byte ^ 0xff]).unwrap();
+        storage.sync_file(&name).unwrap();
+        let reopened = ContainerRepository::new(FsStorageIo::open(&root).unwrap());
+        assert!(
+            matches!(reopened.read(id), Err(StoreError::Format(_))),
+            "damaged {region}"
+        );
+        assert!(reopened.audit_published().is_err(), "damaged {region}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

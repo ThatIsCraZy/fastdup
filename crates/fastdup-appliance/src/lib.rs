@@ -31,7 +31,7 @@ pub use pool_isolation::{
 pub use checkpoint::{
     CHECKPOINT_DIRTY_PAYLOAD_BYTES_V1, CheckpointMetrics, CheckpointPhaseMetrics, CpuPhaseStatus,
     DurableNamespace, DurableNamespaceError, GenerationProofSetStatus,
-    INGEST_PENDING_GATE_BYTES_V1, INODE_RESERVATION_SPAN_V1, ProfiledCheckpoint,
+    INGEST_PENDING_GATE_BYTES_V1, INODE_RESERVATION_SPAN_V1, ProfiledCheckpoint, WriteThroughBytes,
     WriteThroughStatus, checkpoint_exact_index_profile_v1, checkpoint_policy_set,
 };
 pub use checkpoint_trigger::{

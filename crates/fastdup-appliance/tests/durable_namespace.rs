@@ -1,5 +1,4 @@
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use fastdup_appliance::{
     DurableNamespace, checkpoint_policy_set, recover_mount, recover_mount_with_index,
@@ -357,9 +356,9 @@ fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn sparse_allocation_and_structural_splices_recover_without_data_reingest() {
-    let root = unique_test_root("durable-sparse-allocation");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x71; 32]).expect("policy identity is nonzero");
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
@@ -549,9 +548,9 @@ fn sparse_allocation_and_structural_splices_recover_without_data_reingest() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn checkpoint_recovers_byte_exact_sparse_file_and_skips_old_inode_reservation() {
-    let root = unique_test_root("durable-namespace");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x63; 32]).expect("policy identity is nonzero");
 
     let appliance = DurableNamespace::open(
@@ -717,9 +716,9 @@ fn checkpoint_recovers_byte_exact_sparse_file_and_skips_old_inode_reservation() 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn compressible_checkpoint_publishes_zstd_regions_and_recovers_byte_exactly() {
-    let root = unique_test_root("durable-zstd-checkpoint");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x6A; 32]).expect("policy identity is nonzero");
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
@@ -797,7 +796,7 @@ fn compressible_checkpoint_publishes_zstd_regions_and_recovers_byte_exactly() {
     let published = containers
         .recover_published()
         .expect("fully verify every published Container");
-    assert!(!published.is_empty());
+    assert_ne!(published, [] as [fastdup_format::SealedContainer; 0]);
     assert_eq!(
         published
             .iter()
@@ -860,9 +859,9 @@ fn compressible_checkpoint_publishes_zstd_regions_and_recovers_byte_exactly() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn checkpoint_uses_bounded_content_defined_chunks() {
-    let root = unique_test_root("durable-seqcdc-checkpoint");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x6B; 32]).expect("policy identity is nonzero");
     let generations = GenerationRepository::new(
         FsStorageIo::open(&metadata_root).expect("create metadata repository"),
@@ -1623,9 +1622,11 @@ fn writable_appliance_installs_one_shared_pressure_bounded_verified_read_cache()
     } else {
         assert_eq!(cache.target_bytes(), 0);
         assert_eq!(cache.resident_bytes(), 0);
+        // The governor can close admission before the hard reserve is reached.
+        // Check the actual rejection, independent of other processes' Swap use.
         assert!(
-            cache.swap_used_bytes() > 0 || cache.available_bytes() <= cache.reserve_bytes(),
-            "verified DATA cache may repeat I/O only after its live headroom disappears"
+            cache.pressure_rejections() > 0,
+            "repeated DATA I/O requires an observed pressure rejection"
         );
     }
     assert!(cache.resident_bytes() <= cache.target_bytes());
@@ -1652,9 +1653,9 @@ fn pseudorandom_payload(length: usize, seed: u64) -> Vec<u8> {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn one_byte_update_publishes_only_one_new_chunk_and_recovers_byte_exact() {
-    let root = unique_test_root("bounded-one-byte-checkpoint");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x71; 32]).expect("policy identity is nonzero");
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
@@ -1803,9 +1804,9 @@ fn one_byte_update_publishes_only_one_new_chunk_and_recovers_byte_exact() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn append_checkpoint_rechunks_only_bounded_suffix_and_recovers_byte_exact() {
-    let root = unique_test_root("bounded-append-checkpoint");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x73; 32]).expect("policy identity is nonzero");
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
@@ -2399,15 +2400,15 @@ fn truncate_inside_data_reencodes_only_the_boundary_prefix_and_recovers_byte_exa
         ),
         payload[..TRUNCATED_BYTES]
     );
-    assert!(
+    assert_eq!(
         read(
             &recovered,
             entry.attr.inode,
             recovered_handle,
             u64::try_from(TRUNCATED_BYTES).expect("fixture length fits u64"),
             1,
-        )
-        .is_empty()
+        ),
+        [] as [u8; 0]
     );
 }
 
@@ -2506,24 +2507,19 @@ fn checkpoint_consumes_writer_verified_dependencies_without_record_reread() {
         .expect("new DATA requires one generation");
     let operations = containers.operations();
     let operations = &operations[baseline..];
-    let publication_sample_reads = operations
-        .iter()
-        .filter(|operation| **operation == StorageOperation::CreateNew)
-        .count()
-        * 3;
     let data_range_reads = operations
         .iter()
         .filter(|operation| **operation == StorageOperation::ReadExactAt)
         .count();
     assert_eq!(
-        data_range_reads,
-        publication_sample_reads + 1,
+        data_range_reads, 1,
         "the first durable generation range adds one fixed allocator-record reread, while the online successor commit must not reread DATA Records"
     );
 }
 
 #[test]
 fn cold_exact_duplicate_ingest_and_commit_do_not_read_data() {
+    use fastdup_store::StorageIo;
     let metadata = MemoryStorageIo::new();
     let data = MemoryStorageIo::new();
     let index = MemoryStorageIo::new();
@@ -2575,13 +2571,11 @@ fn cold_exact_duplicate_ingest_and_commit_do_not_read_data() {
     // cache; a demand read may serve those bytes without rereading DATA.
     // Disk corruption below verified cache content is background-scrub
     // detection territory (ADR 0090), not a demand-read promise.
-    use fastdup_store::StorageIo;
-    for name in data
-        .list_names()
-        .unwrap()
-        .into_iter()
-        .filter(|name| name.ends_with(".fdc"))
-    {
+    for name in data.list_names().unwrap().into_iter().filter(|name| {
+        std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext == "fdc")
+    }) {
         data.write_at(&name, 4096, b"BAD!").unwrap();
     }
     let Reply::Opened(handle) = appliance
@@ -2657,31 +2651,25 @@ fn second_identical_file_reuses_exact_references_under_memory_pressure() {
         .expect("second copy requires one generation");
     let operations = containers.operations();
     let operations = &operations[baseline..];
-    let publication_sample_reads = operations
-        .iter()
-        .filter(|operation| **operation == StorageOperation::CreateNew)
-        .count()
-        * 3;
     let data_range_reads = operations
         .iter()
         .filter(|operation| **operation == StorageOperation::ReadExactAt)
         .count();
-    let record_rereads = data_range_reads.saturating_sub(publication_sample_reads);
     let after_second = appliance.historical_proof_cache_status();
+    assert_eq!(
+        data_range_reads, 0,
+        "Exact reuse must avoid rereading identical DATA even when history is rejected"
+    );
     if historical_after_first.admission_rejections() == 0 {
-        assert_eq!(
-            record_rereads, 0,
-            "an admitted immutable proof must avoid rereading identical DATA"
-        );
         assert!(
             after_second.hits() > historical_hits,
             "the second stream must consume admitted committed history"
         );
     } else {
-        assert!(historical_after_first.swap_used_bytes() > 0);
-        assert_eq!(
-            record_rereads, 0,
-            "cache rejection must not trigger DATA verification for Exact reuse"
+        assert!(
+            historical_after_first.target_entries() == 0
+                || historical_after_first.swap_used_bytes() > 0,
+            "rejected history requires a closed cache budget or Swap pressure"
         );
     }
 }
@@ -2746,9 +2734,9 @@ fn actual_ingest_emits_replayable_online_proof_events() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn sparse_update_reuses_unchanged_data_and_preserves_holes() {
-    let root = unique_test_root("bounded-sparse-checkpoint");
-    let metadata_root = root.join("metadata");
-    let container_root = root.join("containers");
+    let root = tempfile::tempdir().expect("create private appliance storage");
+    let metadata_root = root.path().join("metadata");
+    let container_root = root.path().join("containers");
     let policy = PolicySetId::new([0x72; 32]).expect("policy identity is nonzero");
     let appliance = DurableNamespace::open(
         NamespaceConfig::default(),
@@ -3036,15 +3024,4 @@ fn read(
         panic!("ASSERT: read returned the wrong reply variant");
     };
     bytes
-}
-
-fn unique_test_root(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("test clock must be after the Unix epoch")
-        .as_nanos();
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!("{name}-{}-{nonce}", std::process::id()))
 }

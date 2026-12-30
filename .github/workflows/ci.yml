@@ -8,14 +8,26 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      # Each runner builds the workspace once. Cache only third-party crates.
+      CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@v7
+      - name: Install Rust from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Cache Cargo downloads and compiled dependencies
+        uses: actions/cache@v6
         with:
-          components: clippy, rustfmt
-      - uses: actions/setup-node@v4
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            .artifacts/target/debug/build/*
+            !.artifacts/target/debug/build/fastdup-*
+            !.artifacts/target/debug/build/fuse3
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: web/fastdup-ui/package-lock.json
       - name: Install Web UI dependencies

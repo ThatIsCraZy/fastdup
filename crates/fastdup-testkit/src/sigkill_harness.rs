@@ -100,7 +100,6 @@ impl RandomizedSigkillConfig {
             )?);
         }
         Ok(RandomizedSigkillReport {
-            run_root,
             seed: self.seed,
             cases: reports,
         })
@@ -109,17 +108,11 @@ impl RandomizedSigkillConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RandomizedSigkillReport {
-    run_root: PathBuf,
     seed: u64,
     cases: Vec<RandomizedSigkillCaseReport>,
 }
 
 impl RandomizedSigkillReport {
-    #[must_use]
-    pub fn run_root(&self) -> &Path {
-        &self.run_root
-    }
-
     #[must_use]
     pub const fn seed(&self) -> u64 {
         self.seed
@@ -133,17 +126,11 @@ impl RandomizedSigkillReport {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RandomizedSigkillCaseReport {
-    seed: u64,
     acknowledged_operations: usize,
     recovered_prefix: usize,
 }
 
 impl RandomizedSigkillCaseReport {
-    #[must_use]
-    pub const fn seed(self) -> u64 {
-        self.seed
-    }
-
     #[must_use]
     pub const fn acknowledged_operations(self) -> usize {
         self.acknowledged_operations
@@ -526,7 +513,6 @@ fn run_randomized_case(
         });
     }
     Ok(RandomizedSigkillCaseReport {
-        seed,
         acknowledged_operations: observations.len().saturating_sub(1),
         recovered_prefix,
     })

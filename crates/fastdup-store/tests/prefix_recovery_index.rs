@@ -219,14 +219,12 @@ fn fallback_verifies_dependent_targets_and_rejects_damaged_base_and_target() {
     );
     assert_eq!(*storage.whole_reads.lock().unwrap(), 0);
     for container in [id(0x41), id(0x42)] {
-        let name = format!(
-            "{}.fdc",
-            container
-                .bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let mut name = String::new();
+        for byte in container.bytes() {
+            use std::fmt::Write as _;
+            write!(&mut name, "{byte:02x}").unwrap();
+        }
+        name.push_str(".fdc");
         let offset = 4096 + 192;
         let byte = storage.inner.read_exact_at(&name, offset, 1).unwrap()[0];
         storage.write_at(&name, offset, &[byte ^ 0x80]).unwrap();
@@ -301,7 +299,9 @@ fn incomplete_exact_index_preserves_checked_records_and_uses_later_hints() {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(name, offset, _)| name.ends_with(".fdc")
+                .filter(|(name, offset, _)| std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "fdc")
                     && *offset == entry.location().record_offset())
                 .count(),
             1,

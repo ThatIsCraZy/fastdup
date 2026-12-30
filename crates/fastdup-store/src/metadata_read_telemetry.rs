@@ -293,6 +293,64 @@ mod tests {
     use crate::{FsStorageIo, StorageIo};
 
     #[test]
+    fn verified_batches_skip_raw_pages_but_small_and_structural_reads_share_them() {
+        let root = std::path::PathBuf::from(std::env::var_os("TMPDIR").unwrap())
+            .join(format!("record-range-{}", std::process::id()));
+        let storage = FsStorageIo::open(&root).unwrap();
+        let cache =
+            crate::ReadCacheNamespace::isolated(crate::ReadCacheClass::StorageRange, 1 << 20);
+        storage
+            .immutable_leases
+            .range_cache
+            .set(cache.clone())
+            .unwrap();
+        let name = "abababababababababababababababab.fdc";
+        let body: Vec<_> = (0..=u8::MAX).cycle().take(16384).collect();
+        storage.create_new(name).unwrap();
+        storage.write_at(name, 0, &body).unwrap();
+        storage.sync_file(name).unwrap();
+        assert_eq!(storage.object_len(name).unwrap(), body.len() as u64);
+        let baseline = cache.stats().entries;
+        assert_eq!(
+            storage.read_record_at(name, 17, 12000).unwrap(),
+            &body[17..12017]
+        );
+        assert_eq!(cache.stats().entries, baseline);
+        assert_eq!(
+            storage.read_structure_at(name, 0, 4096).unwrap(),
+            &body[..4096]
+        );
+        assert_eq!(cache.stats().entries, baseline + 1);
+        assert_eq!(
+            storage.read_record_at(name, 77, 1024).unwrap(),
+            &body[77..1101]
+        );
+        assert_eq!(cache.stats().entries, baseline + 1);
+        assert_eq!(
+            storage.read_record_at(name, 4096, 4096).unwrap(),
+            &body[4096..8192]
+        );
+        assert_eq!(cache.stats().entries, baseline + 2);
+        assert_eq!(
+            storage.read_exact_at(name, 8192, 8192).unwrap(),
+            &body[8192..]
+        );
+        assert_eq!(cache.stats().entries, baseline + 4);
+        assert_eq!(
+            storage.read_record_at(name, 8193, 8192).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+        );
+        assert_eq!(
+            storage
+                .read_record_at(name, 0, crate::MAX_STORAGE_RANGE_BYTES + 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn filesystem_reads_report_ranges_files_errors_and_restore_reason() {
         let root = std::path::PathBuf::from(std::env::var_os("TMPDIR").unwrap())
             .join(format!("metadata-reads-{}", std::process::id()));

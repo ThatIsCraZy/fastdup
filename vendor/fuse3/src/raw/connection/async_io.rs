@@ -4,10 +4,15 @@ use std::env;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
+use std::io::IoSlice;
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "macos"
+))]
+use std::io::IoSliceMut;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Write;
-use std::io::{IoSlice, IoSliceMut};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 #[cfg(any(
@@ -131,11 +136,11 @@ impl FuseConnection {
         })
     }
 
-    pub async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(
+    pub async fn read_vectored(
         &self,
         header_buf: Vec<u8>,
-        data_buf: T,
-    ) -> Option<CompleteIoResult<(Vec<u8>, T), usize>> {
+        data_buf: Vec<u8>,
+    ) -> Option<CompleteIoResult<(Vec<u8>, Vec<u8>), usize>> {
         let mut unmount_fut = pin!(self.unmount_notify.notified().fuse());
         let mut read_fut = pin!(self.inner_read_vectored(header_buf, data_buf).fuse());
 
@@ -145,11 +150,11 @@ impl FuseConnection {
         }
     }
 
-    async fn inner_read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(
+    async fn inner_read_vectored(
         &self,
         header_buf: Vec<u8>,
-        data_buf: T,
-    ) -> CompleteIoResult<(Vec<u8>, T), usize> {
+        data_buf: Vec<u8>,
+    ) -> CompleteIoResult<(Vec<u8>, Vec<u8>), usize> {
         match &self.mode {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             ConnectionMode::Block(connection) => {
@@ -216,7 +221,7 @@ enum ConnectionMode {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 struct BlockFuseConnection {
-    file: File,
+    file: Arc<File>,
     read: Mutex<()>,
     write: Mutex<()>,
 }
@@ -230,7 +235,7 @@ impl BlockFuseConnection {
         let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
             read: Mutex::new(()),
             write: Mutex::new(()),
         })
@@ -336,36 +341,23 @@ impl BlockFuseConnection {
         let file = unsafe { File::from_raw_fd(fd) };
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
             read: Mutex::new(()),
             write: Mutex::new(()),
         })
     }
 
-    async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(
+    async fn read_vectored(
         &self,
         mut header_buf: Vec<u8>,
-        mut data_buf: T,
-    ) -> CompleteIoResult<(Vec<u8>, T), usize> {
-        use std::io::Read;
-        use std::mem::ManuallyDrop;
-        use std::os::fd::{AsRawFd, FromRawFd};
-
+        mut data_buf: Vec<u8>,
+    ) -> CompleteIoResult<(Vec<u8>, Vec<u8>), usize> {
         let _guard = self.read.lock().await;
-        let fd = self.file.as_raw_fd();
+        // The blocking task can outlive a cancelled read future.
+        let file = Arc::clone(&self.file);
 
         let ((header_buf, data_buf), res) = async_global_executor::spawn_blocking(move || {
-            // Safety: when we call read, the fd is still valid, when fd is closed and file is
-            // dropped, the read operation will return error
-            let file = unsafe { File::from_raw_fd(fd) };
-            // avoid close the file
-            let mut file = ManuallyDrop::new(file);
-
-            let res = file.read_vectored(&mut [
-                IoSliceMut::new(&mut header_buf),
-                IoSliceMut::new(&mut data_buf),
-            ]);
-
+            let res = super::read_request(file.as_fd(), &mut header_buf, &mut data_buf);
             ((header_buf, data_buf), res)
         })
         .await;
@@ -378,7 +370,7 @@ impl BlockFuseConnection {
         let mut slices = Vec::with_capacity(data.len() + 1);
         slices.push(IoSlice::new(header));
         slices.extend(data.iter().map(|bytes| IoSlice::new(bytes)));
-        (&self.file).write_vectored(&slices)
+        (&*self.file).write_vectored(&slices)
     }
 
     async fn write_vectored<T: Deref<Target = [u8]> + Send, U: Deref<Target = [u8]> + Send>(
@@ -392,9 +384,9 @@ impl BlockFuseConnection {
             let body_extend_data = body_extend_data.as_deref();
 
             match body_extend_data {
-                None => (&self.file).write_vectored(&[IoSlice::new(data.deref())]),
+                None => (&*self.file).write_vectored(&[IoSlice::new(data.deref())]),
 
-                Some(body_extend_data) => (&self.file)
+                Some(body_extend_data) => (&*self.file)
                     .write_vectored(&[IoSlice::new(data.deref()), IoSlice::new(body_extend_data)]),
             }
         };
@@ -517,25 +509,16 @@ impl NonBlockFuseConnection {
         })
     }
 
-    async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(
+    async fn read_vectored(
         &self,
         mut header_buf: Vec<u8>,
-        mut data_buf: T,
-    ) -> CompleteIoResult<(Vec<u8>, T), usize> {
+        mut data_buf: Vec<u8>,
+    ) -> CompleteIoResult<(Vec<u8>, Vec<u8>), usize> {
         let _guard = self.read.lock().await;
 
         let res = self
             .fd
-            .read_with(|fd| {
-                uio::readv(
-                    fd,
-                    &mut [
-                        IoSliceMut::new(&mut header_buf),
-                        IoSliceMut::new(&mut data_buf),
-                    ],
-                )
-                .map_err(Into::into)
-            })
+            .read_with(|fd| super::read_request(fd.as_fd(), &mut header_buf, &mut data_buf))
             .await;
 
         ((header_buf, data_buf), res)

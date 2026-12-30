@@ -11,7 +11,6 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GenerationScrubSummary {
     pub(super) generations: usize,
-    pub(super) first_generation: Option<u64>,
     pub(super) latest_generation: Option<u64>,
     pub(super) latest_namespace_inodes: usize,
     pub(super) latest_manifest_files: usize,
@@ -256,11 +255,6 @@ impl GenerationScrubSummary {
     #[must_use]
     pub const fn generations(self) -> usize {
         self.generations
-    }
-
-    #[must_use]
-    pub const fn first_generation(self) -> Option<u64> {
-        self.first_generation
     }
 
     #[must_use]

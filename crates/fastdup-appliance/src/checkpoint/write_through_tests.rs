@@ -1258,7 +1258,10 @@ fn fragmented_chunks_materialize_directly_into_one_compression_region() {
     )
     .expect("prepare fixture regions");
 
-    assert!(regions.borrowed.is_empty());
+    assert_eq!(
+        regions.borrowed,
+        [] as [std::vec::Vec<fastdup_format::PrehashedChunk<'_>>; 0]
+    );
     assert_eq!(regions.materialized.len(), 1);
     assert_eq!(
         regions.materialized[0].decoded,
@@ -1424,26 +1427,28 @@ fn segmented_seqcdc_matches_contiguous_v1_boundaries() {
 }
 
 #[test]
-fn streaming_seqcdc_matches_contiguous_v1_boundaries() {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut source = vec![0_u8; 4 * 1_024 * 1_024 + 73_019];
-    for byte in &mut source {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *byte = state.to_le_bytes()[0];
+fn a_late_first_batch_uses_idle_overflow_before_evicting_a_staged_lane() {
+    let mut registry = WriteThroughRegistry::default();
+    let lanes = u64::try_from(MAX_ACTIVE_INGEST_LANES_V1).unwrap();
+    for raw in 2..2 + lanes {
+        let inode = InodeId::new(raw).unwrap();
+        let (stream, evicted) = registry.acquire_lane(inode);
+        assert!(evicted.is_none());
+        stream.lock().unwrap().inode = Some(inode);
     }
 
-    let mut stream = SeqCdcStream::new(std::io::Cursor::new(source.as_slice()))
-        .expect("allocate SeqCDC stream fixture");
-    let mut offset = 0_usize;
-    while let Some(observed) = stream.next_chunk().expect("scan SeqCDC stream fixture") {
-        let expected_length = seqcdc_cut(&source[offset..], SEQCDC_CONFIG_V1);
-        assert_eq!(observed, source[offset..offset + expected_length]);
-        offset += expected_length;
+    // One writer is briefly descheduled while the others move beyond the
+    // eviction grace. A ninth stream can still fit without losing a prefix.
+    for _ in 0..3 {
+        for raw in 3..2 + lanes {
+            drop(registry.acquire_lane(InodeId::new(raw).unwrap()));
+        }
     }
-    assert_eq!(offset, source.len());
-    assert_eq!(stream.consumed_bytes(), source.len() as u64);
+    let (stream, evicted) = registry.acquire_lane(InodeId::new(2 + lanes).unwrap());
+    assert!(Arc::ptr_eq(&stream, &registry.overflow));
+    assert!(evicted.is_none());
+    assert!(registry.lanes.contains_key(&InodeId::new(2).unwrap()));
+    assert_eq!(registry.lanes.len(), MAX_ACTIVE_INGEST_LANES_V1);
 }
 
 #[test]

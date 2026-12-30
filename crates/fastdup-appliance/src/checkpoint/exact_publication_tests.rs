@@ -179,12 +179,12 @@ fn publisher_batch_entry_and_command_limits_leave_remaining_work_ordered() {
     assert_eq!(timings.publish.snapshot("commands").completed, 17);
     let recovered = core.repository.recover_active().unwrap().unwrap();
     for ordinal in [0, 16_382, 20_000, 20_001, 30_000, 30_016] {
-        assert!(
-            !recovered
+        assert_ne!(
+            recovered
                 .lookup_transitions(entry(ordinal).chunk_id(), 32)
                 .unwrap()
-                .candidates()
-                .is_empty()
+                .candidates(),
+            []
         );
     }
 }

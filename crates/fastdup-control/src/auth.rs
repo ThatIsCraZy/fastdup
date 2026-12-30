@@ -1,8 +1,6 @@
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
-use argon2::{Argon2, Params, Version};
+use argon2::{Argon2, Params, PasswordHash, PasswordHasher as _, PasswordVerifier as _, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore as _;
 use rusqlite::{OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
@@ -57,6 +55,8 @@ pub enum AuthError {
     UserExists,
     #[error("password hash failed")]
     PasswordHash,
+    #[error("session token generation failed")]
+    TokenGeneration,
 }
 
 #[derive(Clone, Debug)]
@@ -174,8 +174,8 @@ impl SessionManager {
             "UPDATE users SET failed_attempts = 0, locked_until = 0 WHERE username = ?1",
             [username],
         )?;
-        let token = random_token(32);
-        let csrf = random_token(24);
+        let token = random_token::<32>()?;
+        let csrf = random_token::<24>()?;
         connection.execute(
             "INSERT INTO sessions(token_hash, username, csrf_token, expires_at, last_seen) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![token_hash(&token), username, csrf, now + SESSION_SECONDS, now],
@@ -258,20 +258,17 @@ impl SessionManager {
 }
 
 fn hash_password(password: &str) -> Result<String, AuthError> {
-    let mut salt_bytes = [0_u8; 16];
-    rand::rng().fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| AuthError::PasswordHash)?;
     let params = Params::new(19_456, 2, 1, None).map_err(|_| AuthError::PasswordHash)?;
     Argon2::new(argon2::Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|_| AuthError::PasswordHash)
 }
 
-fn random_token(bytes: usize) -> String {
-    let mut random = vec![0_u8; bytes];
-    rand::rng().fill_bytes(&mut random);
-    URL_SAFE_NO_PAD.encode(random)
+fn random_token<const N: usize>() -> Result<String, AuthError> {
+    let mut random = [0_u8; N];
+    getrandom::fill(&mut random).map_err(|_| AuthError::TokenGeneration)?;
+    Ok(URL_SAFE_NO_PAD.encode(random))
 }
 
 fn token_hash(token: &str) -> String {
@@ -281,6 +278,33 @@ fn token_hash(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_argon2id_user_can_log_in_after_upgrade() {
+        // PHC record written by argon2 0.5.3 with the previous salt encoder.
+        let legacy = "$argon2id$v=19$m=19456,t=2,p=1$ZmFzdGR1cC10ZXN0LXYwMQ$2ZRrP3FWf/Il29J/R/u/lsEBz6/4JsXufhooKiJz85A";
+        let directory = tempfile::tempdir().unwrap();
+        let store = ControlStore::open(&directory.path().join("control.db")).unwrap();
+        store
+            .connection()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO users(username,password_hash,must_change) VALUES('admin',?1,0)",
+                [legacy],
+            )
+            .unwrap();
+        let sessions = SessionManager::new(store).unwrap();
+        let login = sessions
+            .login("admin", "compatibility-test-password")
+            .unwrap();
+        assert!(!login.must_change_password);
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(login.session_token).unwrap().len(),
+            32
+        );
+        assert_eq!(URL_SAFE_NO_PAD.decode(login.csrf_token).unwrap().len(), 24);
+    }
 
     #[test]
     fn web_users_have_independent_passwords_and_first_login_change() {

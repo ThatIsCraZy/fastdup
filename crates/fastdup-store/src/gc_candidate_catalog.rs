@@ -782,7 +782,7 @@ impl<I: Clone + StorageIo> GcCandidateCatalogSnapshot<I> {
                     )
                     .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?;
                     let bytes = storage.read_exact_at(name, offset, length)?;
-                    for row_bytes in bytes.chunks_exact(GC_CANDIDATE_CATALOG_ROW_BYTES) {
+                    for row_bytes in bytes.as_chunks::<GC_CANDIDATE_CATALOG_ROW_BYTES>().0 {
                         visit(descriptor.decode_row(ordinal, row_bytes)?)?;
                         ordinal += 1;
                         scanned += 1;
@@ -1301,7 +1301,7 @@ fn audit_named_with<I: StorageIo>(
         )
         .map_err(|_| GcCandidateCatalogStoreError::CounterOverflow)?;
         let bytes = storage.read_exact_at(name, offset, length)?;
-        for row_bytes in bytes.chunks_exact(GC_CANDIDATE_CATALOG_ROW_BYTES) {
+        for row_bytes in bytes.as_chunks::<GC_CANDIDATE_CATALOG_ROW_BYTES>().0 {
             visit(audit.push(row_bytes)?)?;
         }
         ordinal += batch_rows;

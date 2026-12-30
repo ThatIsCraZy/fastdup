@@ -290,10 +290,13 @@ fn disk_telemetry(
     // field 9, its delta includes requests completed between sampler ticks.
     // https://docs.kernel.org/admin-guide/iostats.html
     let average_outstanding_io = previous.and_then(|previous| {
+        if !elapsed.is_finite() || elapsed <= 0.0 {
+            return None;
+        }
         let delta = current
             .weighted_io_millis?
             .checked_sub(previous.weighted_io_millis?)?;
-        (elapsed.is_finite() && elapsed > 0.0).then(|| delta as f64 / (elapsed * 1000.0))
+        Some(delta as f64 / (elapsed * 1000.0))
     });
     let previous = previous.unwrap_or(current);
     let read_sectors = current.read_sectors.saturating_sub(previous.read_sectors);
@@ -460,7 +463,7 @@ mod tests {
             metadata_used_bytes: Some(5_906_501_632),
             ..crate::StorageUsageTelemetry::default()
         };
-        assert!((usage.reduction_ratio().unwrap() - 8.2209552733).abs() < 1e-9);
+        assert!((usage.reduction_ratio().unwrap() - 8.220_955_273_3).abs() < 1e-9);
         usage.logical_allocated_bytes = Some(0);
         assert_eq!(usage.reduction_ratio(), Some(0.0));
         usage.data_used_bytes = None;

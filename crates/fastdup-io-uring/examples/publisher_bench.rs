@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "ring_status submitted={} completed={} root_callers={} ",
                     "root_submissions={} peak_inflight_bytes={} owned_started={} ",
                     "owned_completed={} borrowed_write_copy_bytes={} ",
-                    "direct_write_bytes={} direct_sample_bytes={}"
+                    "direct_write_bytes={} direct_writes={}"
                 ),
                 status.submitted_operations(),
                 status.completed_operations(),
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 status.owned_publications_completed(),
                 status.borrowed_write_copy_bytes(),
                 status.direct_publication_write_bytes(),
-                status.direct_publication_sample_bytes(),
+                status.direct_publication_writes(),
             );
         }
         _ => return Err("MODE must be sync, ring-buffered, or ring-direct".into()),

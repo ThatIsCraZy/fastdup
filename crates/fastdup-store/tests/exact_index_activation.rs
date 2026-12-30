@@ -1,24 +1,13 @@
-use std::{
-    fs::OpenOptions,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-};
+mod common;
+
+use common::test_root;
+use std::{fs::OpenOptions, os::unix::fs::FileExt};
 
 use fastdup_format::{
     ChunkId, ContainerId, ExactIndexEntry, ExactIndexLocation, ExactIndexProfileId, ExactIndexRun,
     ExactIndexRunRef, ExactIndexRunSet, ExactLocationTransition,
 };
 use fastdup_store::{ExactIndexRunRepository, ExactIndexStoreError, FsStorageIo};
-
-fn test_root(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!(
-            "exact-index-activation-{name}-{}",
-            std::process::id()
-        ))
-}
 
 fn run(profile: ExactIndexProfileId, generation: u64, ordinal: u8) -> ExactIndexRun {
     let logical_length = 16_384 + u32::from(ordinal);
@@ -40,9 +29,6 @@ fn run(profile: ExactIndexProfileId, generation: u64, ordinal: u8) -> ExactIndex
 #[test]
 fn activation_recovers_only_one_run_set_with_all_durable_dependencies() {
     let root = test_root("recovery");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0x8A; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local index repository"),
@@ -99,9 +85,6 @@ fn repeated_rotation_stays_bounded_and_offline_audit_selects_the_latest_record()
     const SLOT_BYTES: u64 = 64 * 4_096;
 
     let root = test_root("repeated-rotation");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0x8C; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local index repository"),
@@ -121,7 +104,7 @@ fn repeated_rotation_stays_bounded_and_offline_audit_selects_the_latest_record()
     }
 
     for name in ["exact-index.activation.wal", "exact-index.activation.1.wal"] {
-        let length = std::fs::metadata(root.join(name))
+        let length = std::fs::metadata(root.path().join(name))
             .expect("both fixed activation slots exist")
             .len();
         assert!(
@@ -153,9 +136,6 @@ fn writer_recovery_and_offline_audit_reject_a_corrupt_rotation_peer() {
     const FIRST_ROTATED_GENERATION: u64 = 65;
 
     let root = test_root("corrupt-peer");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0x8D; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local index repository"),
@@ -174,7 +154,7 @@ fn writer_recovery_and_offline_audit_reject_a_corrupt_rotation_peer() {
 
     let corrupt_peer = OpenOptions::new()
         .write(true)
-        .open(root.join("exact-index.activation.wal"))
+        .open(root.path().join("exact-index.activation.wal"))
         .expect("open the now-inactive rotation peer");
     corrupt_peer
         .write_all_at(&[0], 8192)
@@ -202,9 +182,6 @@ fn writer_recovery_and_offline_audit_reject_a_corrupt_rotation_peer() {
 #[test]
 fn recovery_and_offline_audit_reject_a_run_set_missing_one_family_partition() {
     let root = test_root("missing-family-partition");
-    if root.exists() {
-        std::fs::remove_dir_all(&root).expect("remove only this test's prior artifact");
-    }
     let profile = ExactIndexProfileId::new([0x8E; 32]).expect("profile identity is nonzero");
     let repository = ExactIndexRunRepository::new(
         FsStorageIo::open(&root).expect("open workspace-local index repository"),
@@ -235,7 +212,7 @@ fn recovery_and_offline_audit_reject_a_run_set_missing_one_family_partition() {
         use std::fmt::Write as _;
         write!(&mut profile_hex, "{byte:02x}").expect("write into an owned String");
     }
-    std::fs::remove_file(root.join(format!("{profile_hex}.{:016x}.fdx", 11)))
+    std::fs::remove_file(root.path().join(format!("{profile_hex}.{:016x}.fdx", 11)))
         .expect("remove only the selected test partition");
 
     assert!(matches!(

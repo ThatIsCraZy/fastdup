@@ -50,11 +50,11 @@ fn complete_bucket_replacements_survive_compaction_and_restart() {
     let repository = SimilarityIndexRepository::new(storage.clone());
     let online = OnlineSimilarityRepository::open(repository.clone(), &exact).unwrap();
     let data = target();
-    for ordinal in (0..80_u8).rev() {
+    for entry in entries(0..80).iter().rev() {
         online
             .append(
                 &exact.pin_active_generation().unwrap(),
-                &entries(ordinal..ordinal + 1),
+                std::slice::from_ref(entry),
             )
             .unwrap();
         assert!(online.status().active_families <= 24);
@@ -219,16 +219,19 @@ fn filesystem_publication_accepts_entries_whose_length_is_inside_a_band() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn publish_four(storage: &MemoryStorageIo) -> (usize, usize) {
+fn publish_four(storage: &MemoryStorageIo, entries: &[SimilarityIndexEntry]) -> (usize, usize) {
     let exact = exact();
     let repository = SimilarityIndexRepository::new(storage.clone());
     let Ok(online) = OnlineSimilarityRepository::open(repository, &exact) else {
         return (0, storage.operation_count());
     };
     let start = storage.operation_count();
-    for n in 0..4_u8 {
+    for entry in entries {
         if online
-            .append(&exact.pin_active_generation().unwrap(), &entries(n..n + 1))
+            .append(
+                &exact.pin_active_generation().unwrap(),
+                std::slice::from_ref(entry),
+            )
             .is_err()
         {
             break;
@@ -239,7 +242,11 @@ fn publish_four(storage: &MemoryStorageIo) -> (usize, usize) {
 
 #[test]
 fn every_publication_and_compaction_io_fault_recovers_a_complete_prefix() {
-    let (start, end) = publish_four(&MemoryStorageIo::new());
+    // Reuse only the immutable input. Each fault still gets a fresh repository.
+    let entries = entries(0..4);
+    let data = target();
+    let chunk_id = ChunkId::of(&data);
+    let (start, end) = publish_four(&MemoryStorageIo::new(), &entries);
     for after in [false, true] {
         for position in start..end {
             let storage = if after {
@@ -247,14 +254,13 @@ fn every_publication_and_compaction_io_fault_recovers_a_complete_prefix() {
             } else {
                 MemoryStorageIo::with_fail_before(position)
             };
-            publish_four(&storage);
+            publish_four(&storage, &entries);
             storage.crash();
             let repository = SimilarityIndexRepository::new(storage);
             let recovered = OnlineSimilarityRepository::open(repository.clone(), &exact())
                 .unwrap_or_else(|e| panic!("fault {position}, after={after}: {e}"));
-            let data = target();
             let ids: Vec<_> = recovered
-                .candidates_prehashed(ChunkId::of(&data), &data)
+                .candidates_prehashed(chunk_id, &data)
                 .unwrap()
                 .iter()
                 .map(|c| c.chunk_id())

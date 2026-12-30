@@ -203,8 +203,7 @@ async fn run(
                 let operations = (frontend_operations)();
                 let membership = repository
                     .pin_active_generation()
-                    .map(|generation| generation.membership_status())
-                    .unwrap_or_default();
+                    .map_or_default(|generation| generation.membership_status());
                 let cycle = observer.observe(
                     repository.page_cache_status(),
                     membership,

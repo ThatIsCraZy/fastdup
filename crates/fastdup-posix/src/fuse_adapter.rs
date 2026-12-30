@@ -882,6 +882,10 @@ async fn dispatch_mutation_with_backpressure<R>(
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "FUSE callbacks dispatch on first poll, even when they complete synchronously"
+)]
 impl Filesystem for FuseFilesystem {
     fn register_notify(&self, notify: Notify) {
         assert!(
@@ -1260,7 +1264,7 @@ impl Filesystem for FuseFilesystem {
             }
         };
         let Reply::SegmentedData(data) = reply else {
-            unreachable!("ASSERT: a shared read returns shared DATA");
+            unreachable!("ASSERT: a segmented read returns segmented DATA");
         };
         self.frontend_telemetry
             .record_read(Some(data.iter().map(Bytes::len).sum()), started);

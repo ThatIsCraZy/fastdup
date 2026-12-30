@@ -593,7 +593,7 @@ fn exercise_concurrent_append(mount_path: &std::path::Path) -> io::Result<()> {
         usize::try_from(WRITERS * RECORDS).expect("record count fits") * FRAME_BYTES
     );
     let mut observed = std::collections::BTreeSet::new();
-    for frame in bytes.chunks_exact(FRAME_BYTES) {
+    for frame in bytes.as_chunks::<FRAME_BYTES>().0 {
         assert_eq!(&frame[8..], b"FASTDUP!");
         let writer = u32::from_le_bytes(frame[0..4].try_into().expect("four-byte writer"));
         let record = u32::from_le_bytes(frame[4..8].try_into().expect("four-byte record"));

@@ -376,7 +376,7 @@ fn active_run_membership_skips_every_exact_page_for_an_absent_key() {
         .expect("an absent key remains a complete non-authoritative lookup");
 
     assert!(lookup.complete());
-    assert!(lookup.candidates().is_empty());
+    assert_eq!(lookup.candidates(), []);
     let membership = active.membership_status();
     assert_eq!(membership.filter_count(), 4);
     assert!(membership.allocated_bytes() >= 4 * 64);
@@ -454,7 +454,7 @@ fn swap_pressure_disables_run_membership_without_changing_lookup_results() {
         .lookup_transitions(ChunkId::from_bytes([20; 32]), 99_999)
         .expect("an unfiltered absent key uses the normal Exact path");
 
-    assert!(lookup.candidates().is_empty());
+    assert_eq!(lookup.candidates(), []);
     assert!(storage.operations()[baseline..].contains(&StorageOperation::ReadExactAt));
     assert_eq!(active.membership_status().filter_count(), 0);
     assert_eq!(active.membership_status().probes(), 0);

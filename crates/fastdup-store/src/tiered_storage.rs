@@ -50,16 +50,6 @@ impl<D, S> TieredStorageIo<D, S> {
     pub const fn new(data: D, small_file: S) -> Self {
         Self { data, small_file }
     }
-
-    #[must_use]
-    pub const fn data(&self) -> &D {
-        &self.data
-    }
-
-    #[must_use]
-    pub const fn small_file(&self) -> &S {
-        &self.small_file
-    }
 }
 
 impl<D: StorageIo, S: StorageIo> TieredStorageIo<D, S> {
@@ -88,6 +78,16 @@ impl<D: StorageIo, S: StorageIo> TieredStorageIo<D, S> {
         })
     }
 
+    fn ensure_new(&self, name: &str) -> io::Result<()> {
+        if self.locate(name)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "immutable storage object already exists",
+            ));
+        }
+        Ok(())
+    }
+
     fn storage(&self, tier: ExistingTier) -> &dyn StorageIo {
         match tier {
             ExistingTier::Data => &self.data,
@@ -102,12 +102,7 @@ where
     S: StorageIo,
 {
     fn create_new(&self, name: &str) -> io::Result<()> {
-        if self.locate(name)?.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "immutable storage object already exists",
-            ));
-        }
+        self.ensure_new(name)?;
         // Primitive resumable writers are maintenance writers and deliberately
         // default to DATA. Policy-selected frontend publication uses the owned
         // publication method below.
@@ -123,8 +118,28 @@ where
             .write_at(name, offset, bytes)
     }
 
+    fn create_new_unpublished_image(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.ensure_new(name)?;
+        self.data.create_new_unpublished_image(name, bytes)
+    }
+
+    fn write_unpublished_at(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.storage(self.existing(name)?)
+            .write_unpublished_at(name, offset, bytes)
+    }
+
+    fn set_len_unpublished(&self, name: &str, length: u64) -> io::Result<()> {
+        self.storage(self.existing(name)?)
+            .set_len_unpublished(name, length)
+    }
+
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         self.storage(self.existing(name)?).read(name)
+    }
+
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
+        self.storage(self.existing(name)?)
+            .read_bounded(name, maximum)
     }
 
     fn object_len(&self, name: &str) -> io::Result<u64> {
@@ -134,6 +149,15 @@ where
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.storage(self.existing(name)?)
             .read_exact_at(name, offset, length)
+    }
+
+    fn read_record_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.storage(self.existing(name)?)
+            .read_record_at(name, offset, length)
+    }
+
+    fn open_independent<'a>(&'a self, name: &'a str) -> io::Result<crate::IndependentObject<'a>> {
+        self.storage(self.existing(name)?).open_independent(name)
     }
 
     fn read_structure_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {

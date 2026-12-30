@@ -499,7 +499,7 @@ fn old_check_does_not_bypass_demand_or_offline_payload_verification() {
             .pop()
             .unwrap()
             .into_file()
-            .read_at(0, payload.len() as u32)
+            .read_at(0, u32::try_from(payload.len()).unwrap())
             .is_err()
     );
 }
@@ -840,7 +840,7 @@ fn verify_pool_overlaps_payload_reads_and_caps_outstanding_work_at_32() {
     let (metadata, data, _) = fixture(false);
     let publisher = ContainerRepository::new(data.clone());
     let mut ids = vec![id(31)];
-    for byte in 40..(40 + SCRUB_RESUME_MAX_IOS as u8 - 1) {
+    for byte in 40..(40 + u8::try_from(SCRUB_RESUME_MAX_IOS).unwrap() - 1) {
         let payload = vec![byte; 65_536];
         publisher
             .publish_raw(id(byte), u64::from(byte), &[&payload])
@@ -908,7 +908,7 @@ fn verify_pool_joins_cancelled_and_corrupt_reads_without_opening_coverage() {
     let (metadata, data, _) = fixture(false);
     let publisher = ContainerRepository::new(data.clone());
     let mut ids = vec![id(31)];
-    for byte in 40..(40 + SCRUB_RESUME_MAX_IOS as u8 - 1) {
+    for byte in 40..(40 + u8::try_from(SCRUB_RESUME_MAX_IOS).unwrap() - 1) {
         let payload = vec![byte; 65_536];
         publisher
             .publish_raw(id(byte), u64::from(byte), &[&payload])

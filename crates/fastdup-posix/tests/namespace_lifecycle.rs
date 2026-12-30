@@ -674,10 +674,11 @@ fn concurrent_append_writes_are_non_overlapping() {
         usize::from(WRITERS) * usize::from(RECORDS_PER_WRITER) * 4
     );
     let actual = bytes
-        .chunks_exact(4)
-        .map(<[u8; 4]>::try_from)
-        .collect::<Result<BTreeSet<_>, _>>()
-        .expect("frames are exactly four bytes");
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
     let expected = (0..WRITERS)
         .flat_map(|writer| (0..RECORDS_PER_WRITER).map(move |record| [writer, record, 0x5a, 0xa5]))
         .collect::<BTreeSet<_>>();

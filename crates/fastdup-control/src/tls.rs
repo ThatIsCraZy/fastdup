@@ -4,6 +4,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use rcgen::generate_simple_self_signed;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -145,9 +146,7 @@ fn ensure_private_mode(path: &Path) -> Result<(), std::io::Error> {
 }
 
 fn fingerprint(certificate: &[u8]) -> String {
-    let der = rustls_pemfile::certs(&mut std::io::Cursor::new(certificate))
-        .next()
-        .and_then(Result::ok);
+    let der = CertificateDer::from_pem_slice(certificate).ok();
     let digest = Sha256::digest(der.as_ref().map_or(certificate, |der| der.as_ref()));
     let mut result = String::with_capacity(digest.len() * 3 - 1);
     for (index, byte) in digest.iter().enumerate() {

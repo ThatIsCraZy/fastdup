@@ -43,6 +43,9 @@ const DOORKEEPER_WORDS: usize = DOORKEEPER_BITS / 64;
 // Bounded ghost fingerprints of evicted keys per shard. A re-requested ghost
 // key is proven reuse and re-enters with eviction credit.
 const GHOST_CAPACITY: usize = 1024;
+const GHOST_WAYS: usize = 4;
+const GHOST_SETS: usize = GHOST_CAPACITY / GHOST_WAYS;
+const _: () = assert!(GHOST_SETS.is_power_of_two());
 const GHOST_ENTRY_CREDIT: u8 = 16;
 // Foreground pressure refresh evicts only a bounded batch; the background
 // reclaimer finishes large target reductions off the read path.
@@ -121,6 +124,7 @@ impl ReadCacheClass {
     pub(crate) const fn budget_group(self) -> ReadCacheBudgetGroup {
         match self {
             Self::Data => ReadCacheBudgetGroup::VerifiedData,
+            Self::SimilarityPage => ReadCacheBudgetGroup::Similarity,
             Self::ExactPage | Self::ExactMembership | Self::ExactPageBounds => {
                 ReadCacheBudgetGroup::ProtectedExact
             }
@@ -143,6 +147,7 @@ impl ReadCacheClass {
 pub(crate) enum ReadCacheBudgetGroup {
     VerifiedData,
     ProtectedExact,
+    Similarity,
     Other,
 }
 
@@ -150,16 +155,60 @@ pub(crate) enum ReadCacheBudgetGroup {
 enum EvictionScope {
     VerifiedData,
     ProtectedExact,
+    Similarity,
     Other,
+    Handles,
     Unprotected,
     All,
 }
 
+// Handles have a separate descriptor limit but still use the Other byte
+// budget. Pinned queues participate only in namespace cleanup.
+#[derive(Clone, Copy)]
+enum Queue {
+    Data,
+    Other,
+    Handles,
+    Similarity,
+    Exact,
+    Pinned,
+}
+const QUEUE_COUNT: usize = Queue::Pinned as usize + 1;
+
+impl Queue {
+    const fn for_class(class: ReadCacheClass) -> Self {
+        match class {
+            ReadCacheClass::StorageHandle => Self::Handles,
+            class if class.pinned() => Self::Pinned,
+            _ => match class.budget_group() {
+                ReadCacheBudgetGroup::VerifiedData => Self::Data,
+                ReadCacheBudgetGroup::Other => Self::Other,
+                ReadCacheBudgetGroup::Similarity => Self::Similarity,
+                ReadCacheBudgetGroup::ProtectedExact => Self::Exact,
+            },
+        }
+    }
+}
+
 impl EvictionScope {
+    const fn queues(self) -> &'static [Queue] {
+        use Queue::{Data, Exact, Handles, Other, Similarity};
+        match self {
+            Self::VerifiedData => &[Data],
+            Self::ProtectedExact => &[Exact],
+            Self::Similarity => &[Similarity],
+            Self::Other => &[Other, Handles],
+            Self::Handles => &[Handles],
+            Self::Unprotected => &[Data, Other, Handles, Similarity],
+            Self::All => &[Data, Other, Handles, Similarity, Exact],
+        }
+    }
+
     const fn of_group(group: ReadCacheBudgetGroup) -> Self {
         match group {
             ReadCacheBudgetGroup::VerifiedData => Self::VerifiedData,
             ReadCacheBudgetGroup::ProtectedExact => Self::ProtectedExact,
+            ReadCacheBudgetGroup::Similarity => Self::Similarity,
             ReadCacheBudgetGroup::Other => Self::Other,
         }
     }
@@ -206,6 +255,7 @@ struct Counters {
     sketch_rejections: AtomicU64,
     entries: AtomicU64,
     resident: AtomicU64,
+    compressed: crate::read_cache::CompressedResidency,
 }
 
 /// Per-representation observations; capacity belongs to the common cache.
@@ -265,60 +315,36 @@ struct Entries {
     // Keys carry full content identities; a fast non-cryptographic hasher
     // is sufficient because equality always compares the complete key.
     map: hashbrown::HashMap<Key, Entry>,
-    verified_clock: VecDeque<Key>,
-    protected_clock: VecDeque<Key>,
-    other_clock: VecDeque<Key>,
-    pinned_clock: VecDeque<Key>,
+    clocks: [VecDeque<Key>; QUEUE_COUNT],
     stale_keys: usize,
     sketch: Box<[u8]>,
     doorkeeper: Box<[u64]>,
     doorkeeper_sets: u32,
     sketch_ops: u32,
-    ghost: VecDeque<u64>,
+    ghost: Box<[[u64; GHOST_WAYS]]>,
 }
 
 impl Default for Entries {
     fn default() -> Self {
         Self {
             map: hashbrown::HashMap::new(),
-            verified_clock: VecDeque::new(),
-            protected_clock: VecDeque::new(),
-            other_clock: VecDeque::new(),
-            pinned_clock: VecDeque::new(),
+            clocks: std::array::from_fn(|_| VecDeque::new()),
             stale_keys: 0,
             sketch: vec![0; SKETCH_COUNTERS].into_boxed_slice(),
             doorkeeper: vec![0; DOORKEEPER_WORDS].into_boxed_slice(),
             doorkeeper_sets: 0,
             sketch_ops: 0,
-            ghost: VecDeque::new(),
+            ghost: vec![[0; GHOST_WAYS]; GHOST_SETS].into_boxed_slice(),
         }
     }
 }
 
 impl Entries {
-    fn clock(&mut self, group: ReadCacheBudgetGroup) -> &mut VecDeque<Key> {
-        match group {
-            ReadCacheBudgetGroup::VerifiedData => &mut self.verified_clock,
-            ReadCacheBudgetGroup::ProtectedExact => &mut self.protected_clock,
-            ReadCacheBudgetGroup::Other => &mut self.other_clock,
-        }
-    }
-
     fn pop(&mut self, scope: EvictionScope) -> Option<Key> {
-        match scope {
-            EvictionScope::VerifiedData => self.verified_clock.pop_front(),
-            EvictionScope::ProtectedExact => self.protected_clock.pop_front(),
-            EvictionScope::Other => self.other_clock.pop_front(),
-            EvictionScope::Unprotected => self
-                .verified_clock
-                .pop_front()
-                .or_else(|| self.other_clock.pop_front()),
-            EvictionScope::All => self
-                .verified_clock
-                .pop_front()
-                .or_else(|| self.other_clock.pop_front())
-                .or_else(|| self.protected_clock.pop_front()),
-        }
+        scope
+            .queues()
+            .iter()
+            .find_map(|&q| self.clocks[q as usize].pop_front())
     }
 
     fn sketch_increment(&mut self, fingerprint: u64) {
@@ -352,62 +378,72 @@ impl Entries {
         }
     }
 
+    // The doorkeeper absorbs the first touch. One increment therefore
+    // suggests reuse. A fingerprint collision only affects admission.
+    fn suggests_reuse(&self, fingerprint: u64) -> bool {
+        self.sketch_estimate(fingerprint) >= 1 || self.ghost_contains(fingerprint)
+    }
+
     fn sketch_estimate(&self, fingerprint: u64) -> u8 {
         let index = usize::try_from(fingerprint >> 32).unwrap_or(0) & (SKETCH_COUNTERS - 1);
         self.sketch[index]
     }
 
+    // Admission and eviction hold the shared budget lock. Bound each
+    // history probe to four fingerprints instead of scanning the entire
+    // shard. Collisions can only lose replacement hints, never return data.
+    fn ghost_set(fingerprint: u64) -> usize {
+        // The low bits already selected this shard.
+        usize::try_from((fingerprint / SHARDS as u64) & (GHOST_SETS as u64 - 1))
+            .expect("ASSERT: ghost set is bounded")
+    }
+
+    fn ghost_contains(&self, fingerprint: u64) -> bool {
+        fingerprint != 0 && self.ghost[Self::ghost_set(fingerprint)].contains(&fingerprint)
+    }
+
     fn ghost_remember(&mut self, fingerprint: u64) {
-        if self.ghost.iter().any(|known| *known == fingerprint) {
+        if fingerprint == 0 || self.ghost_contains(fingerprint) {
             return;
         }
-        if self.ghost.len() == GHOST_CAPACITY {
-            self.ghost.pop_front();
-        }
-        self.ghost.push_back(fingerprint);
+        let set = &mut self.ghost[Self::ghost_set(fingerprint)];
+        set.rotate_right(1);
+        set[0] = fingerprint;
     }
 
     fn ghost_take(&mut self, fingerprint: u64) -> bool {
-        let Some(position) = self.ghost.iter().position(|known| *known == fingerprint) else {
+        if fingerprint == 0 {
+            return false;
+        }
+        let set = &mut self.ghost[Self::ghost_set(fingerprint)];
+        let Some(position) = set.iter().position(|known| *known == fingerprint) else {
             return false;
         };
-        self.ghost.remove(position);
+        set[position..].rotate_left(1);
+        set[GHOST_WAYS - 1] = 0;
         true
     }
 
     fn push(&mut self, class: ReadCacheClass, key: Key) {
-        if class.pinned() {
-            self.pinned_clock.push_back(key);
-        } else {
-            self.clock(class.budget_group()).push_back(key);
-        }
+        self.clocks[Queue::for_class(class) as usize].push_back(key);
     }
 
     fn reserve(&mut self, class: ReadCacheClass) -> Result<(), ()> {
-        if class.pinned() {
-            self.pinned_clock.try_reserve(1).map_err(|_| ())
-        } else {
-            self.clock(class.budget_group())
-                .try_reserve(1)
-                .map_err(|_| ())
-        }
+        self.clocks[Queue::for_class(class) as usize]
+            .try_reserve(1)
+            .map_err(|_| ())
     }
 
     fn clocks_len(&self) -> usize {
-        self.verified_clock.len()
-            + self.protected_clock.len()
-            + self.other_clock.len()
-            + self.pinned_clock.len()
+        self.clocks.iter().map(VecDeque::len).sum()
     }
 
     fn clock_len(&self, scope: EvictionScope) -> usize {
-        match scope {
-            EvictionScope::VerifiedData => self.verified_clock.len(),
-            EvictionScope::ProtectedExact => self.protected_clock.len(),
-            EvictionScope::Other => self.other_clock.len(),
-            EvictionScope::Unprotected => self.verified_clock.len() + self.other_clock.len(),
-            EvictionScope::All => self.clocks_len(),
-        }
+        scope
+            .queues()
+            .iter()
+            .map(|&q| self.clocks[q as usize].len())
+            .sum()
     }
 
     fn reclaim_clocks(&mut self) {
@@ -417,33 +453,21 @@ impl Entries {
         {
             return;
         }
-        let Self {
-            map,
-            verified_clock,
-            protected_clock,
-            other_clock,
-            pinned_clock,
-            stale_keys,
-            ..
-        } = self;
-        for clock in [verified_clock, protected_clock, other_clock, pinned_clock] {
-            clock.retain(|key| map.contains_key(key));
+        for clock in &mut self.clocks {
+            clock.retain(|key| self.map.contains_key(key));
         }
-        *stale_keys = 0;
+        self.stale_keys = 0;
     }
 
     fn purge_namespace(&mut self, namespace: u64) -> Vec<Entry> {
         let Self {
             map,
-            verified_clock,
-            protected_clock,
-            other_clock,
-            pinned_clock,
+            clocks,
             stale_keys,
             ..
         } = self;
         let mut removed = Vec::new();
-        for clock in [verified_clock, protected_clock, other_clock, pinned_clock] {
+        for clock in clocks {
             let mut retained = VecDeque::new();
             while let Some(key) = clock.pop_front() {
                 if key.namespace == namespace {
@@ -469,12 +493,7 @@ impl Entries {
         if self.map.capacity() > self.map.len().saturating_mul(2) {
             self.map.shrink_to_fit();
         }
-        for clock in [
-            &mut self.verified_clock,
-            &mut self.protected_clock,
-            &mut self.other_clock,
-            &mut self.pinned_clock,
-        ] {
+        for clock in &mut self.clocks {
             if clock.capacity() > clock.len().saturating_mul(2) {
                 clock.shrink_to_fit();
             }
@@ -493,7 +512,9 @@ struct Admission {
     cursor: usize,
     verified_bytes: u64,
     protected_bytes: u64,
+    similarity_bytes: u64,
     other_bytes: u64,
+    resident_handles: usize,
     // Broker lease (including fixed bytes) whose eviction is still in
     // progress. Set by pressure refresh, acknowledged once resident bytes
     // reach the target, possibly by the background reclaimer.
@@ -501,6 +522,11 @@ struct Admission {
 }
 
 impl Admission {
+    fn can_warm_data(&self, added: u64) -> bool {
+        self.verified_bytes.saturating_add(added) <= verified_data_limit(self.target)
+            && self.resident.saturating_add(added) <= self.target
+    }
+
     fn charge(&mut self, class: ReadCacheClass, bytes: u64) {
         if class.pinned() {
             self.pinned_bytes = self.pinned_bytes.saturating_add(bytes);
@@ -513,6 +539,9 @@ impl Admission {
             }
             ReadCacheBudgetGroup::ProtectedExact => {
                 self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+            }
+            ReadCacheBudgetGroup::Similarity => {
+                self.similarity_bytes = self.similarity_bytes.saturating_add(bytes);
             }
             ReadCacheBudgetGroup::Other => {
                 self.other_bytes = self.other_bytes.saturating_add(bytes);
@@ -533,6 +562,9 @@ impl Admission {
             ReadCacheBudgetGroup::ProtectedExact => {
                 self.protected_bytes = self.protected_bytes.saturating_sub(bytes);
             }
+            ReadCacheBudgetGroup::Similarity => {
+                self.similarity_bytes = self.similarity_bytes.saturating_sub(bytes);
+            }
             ReadCacheBudgetGroup::Other => {
                 self.other_bytes = self.other_bytes.saturating_sub(bytes);
             }
@@ -544,13 +576,16 @@ impl Admission {
     }
 
     fn unprotected_bytes(&self) -> u64 {
-        self.verified_bytes.saturating_add(self.other_bytes)
+        self.verified_bytes
+            .saturating_add(self.other_bytes)
+            .saturating_add(self.similarity_bytes)
     }
 
     const fn group_bytes(&self, group: ReadCacheBudgetGroup) -> u64 {
         match group {
             ReadCacheBudgetGroup::VerifiedData => self.verified_bytes,
             ReadCacheBudgetGroup::ProtectedExact => self.protected_bytes,
+            ReadCacheBudgetGroup::Similarity => self.similarity_bytes,
             ReadCacheBudgetGroup::Other => self.other_bytes,
         }
     }
@@ -559,11 +594,29 @@ impl Admission {
         match group {
             ReadCacheBudgetGroup::VerifiedData => verified_data_limit(self.target),
             ReadCacheBudgetGroup::ProtectedExact => protected_exact_limit(self.target),
+            // Audited Similarity pages occupy idle Exact capacity in
+            // preference to streaming records or raw storage ranges. No
+            // additional reservation: Exact can reclaim every lent byte.
+            ReadCacheBudgetGroup::Similarity => {
+                protected_exact_limit(self.target).saturating_sub(self.protected_bytes)
+            }
             ReadCacheBudgetGroup::Other => self
                 .target
                 .saturating_sub(verified_data_limit(self.target))
                 .saturating_sub(protected_exact_limit(self.target)),
         }
+    }
+
+    fn audited_index_growth(&self, batch: u64) -> u64 {
+        // Scale the missing bytes to the target that covers both indexes.
+        // Never request more than one batch's share per completed audit.
+        let index = self.protected_bytes.saturating_add(self.similarity_bytes);
+        index
+            .saturating_add(batch)
+            .saturating_sub(protected_exact_limit(self.target))
+            .min(batch)
+            .saturating_mul(10_000)
+            .div_ceil(PROTECTED_EXACT_SHARE_BASIS_POINTS)
     }
 
     /// Bytes by which a group currently borrows beyond its guarantee.
@@ -650,9 +703,8 @@ impl Core {
 
     fn fingerprint(key: Key) -> u64 {
         let mut hash = key.namespace ^ key.object.ordinal;
-        for bytes in key.object.identity.chunks_exact(8) {
-            hash = hash.rotate_left(13)
-                ^ u64::from_le_bytes(bytes.try_into().expect("ASSERT: eight identity bytes"));
+        for &bytes in key.object.identity.as_chunks::<8>().0 {
+            hash = hash.rotate_left(13) ^ u64::from_le_bytes(bytes);
         }
         // Final avalanche so shard bits, sketch bits, and ghost equality
         // draw on independent parts of the identity mix.
@@ -765,10 +817,14 @@ impl Core {
             let value = Arc::clone(&entry.value)
                 .downcast::<T>()
                 .expect("ASSERT: a typed cache namespace cannot change representation type");
-            entry.credit = entry
-                .credit
-                .saturating_add(entry.class.hit_credit())
-                .min(32);
+            // Streaming compaction may consume a resident page. It must not
+            // promote every page it walks over genuinely hot demand data.
+            if !crate::read_intent::scan() {
+                entry.credit = entry
+                    .credit
+                    .saturating_add(entry.class.hit_credit())
+                    .min(32);
+            }
             for observation in [counters, &self.counters] {
                 observation.hits.fetch_add(1, Ordering::Relaxed);
                 observation
@@ -785,12 +841,13 @@ impl Core {
 
     /// Victim order under contention: the group borrowing furthest beyond
     /// its guarantee yields first. Ties prefer Verified DATA, then Other,
-    /// then protected Exact, keeping dedup acceleration resident longest.
+    /// then Similarity, with Exact dedup acceleration last.
     fn pressure_victim_scope(state: &Admission) -> EvictionScope {
         let mut best: Option<(u64, ReadCacheBudgetGroup)> = None;
         for group in [
             ReadCacheBudgetGroup::VerifiedData,
             ReadCacheBudgetGroup::Other,
+            ReadCacheBudgetGroup::Similarity,
             ReadCacheBudgetGroup::ProtectedExact,
         ] {
             let excess = state.group_excess(group);
@@ -821,6 +878,7 @@ impl Core {
         for group in [
             ReadCacheBudgetGroup::VerifiedData,
             ReadCacheBudgetGroup::Other,
+            ReadCacheBudgetGroup::Similarity,
             ReadCacheBudgetGroup::ProtectedExact,
         ] {
             if group == incoming {
@@ -833,6 +891,11 @@ impl Core {
         }
         if let Some((_, group)) = best {
             return Some(EvictionScope::of_group(group));
+        }
+        // The only remaining lender is Exact itself. Reclaim its loan
+        // before replacing a resident Exact page, even on the first insert.
+        if incoming == ReadCacheBudgetGroup::ProtectedExact && state.similarity_bytes != 0 {
+            return Some(EvictionScope::Similarity);
         }
         (state.group_bytes(incoming) > 0).then(|| EvictionScope::of_group(incoming))
     }
@@ -889,6 +952,9 @@ impl Core {
 
     fn uncharge(&self, state: &mut Admission, entry: Entry, cause: UnchargeCause) {
         let counters = &entry.allocation.counters;
+        if entry.class == ReadCacheClass::Data {
+            counters.compressed.account(entry.value.as_ref(), false);
+        }
         let payload = if Arc::strong_count(&entry.allocation) == 1 {
             entry.allocation.bytes
         } else {
@@ -896,6 +962,9 @@ impl Core {
         };
         let charge = ENTRY_BYTES + payload;
         state.uncharge(entry.class, charge);
+        if entry.class == ReadCacheClass::StorageHandle {
+            state.resident_handles -= 1;
+        }
         for observation in [counters.as_ref(), &self.counters] {
             observation.resident.fetch_sub(charge, Ordering::Relaxed);
             observation.entries.fetch_sub(1, Ordering::Relaxed);
@@ -1091,8 +1160,8 @@ struct Namespace {
     owned: Option<Mutex<Vec<Key>>>,
 }
 
-impl Namespace {
-    fn purge_ownership(&self) {
+impl Drop for Namespace {
+    fn drop(&mut self) {
         if let Some(owned) = &self.owned {
             let keys =
                 std::mem::take(&mut *owned.lock().expect("ASSERT: cache owner list poisoned"));
@@ -1100,12 +1169,6 @@ impl Namespace {
         } else {
             self.core.purge_namespace(self.id);
         }
-    }
-}
-
-impl Drop for Namespace {
-    fn drop(&mut self) {
-        self.purge_ownership();
     }
 }
 
@@ -1328,11 +1391,9 @@ impl ReadCacheNamespace {
         self.insert_groups_inner(groups, false)
     }
 
-    /// Speculative writer warming: DATA offered without a demand miss may
-    /// fill (and FIFO-recycle within) its guaranteed share, but it never
-    /// borrows another group's idle share and never evicts outside DATA.
-    /// Demand reads and restore prefetch keep the borrowing path above.
-    pub(crate) fn insert_groups_writer_warming<T: Any + Send + Sync>(
+    /// Opportunistic writer and stream warming uses only vacant DATA
+    /// capacity. It cannot displace a useful resident or borrow from Exact.
+    pub(crate) fn insert_groups_warming<T: Any + Send + Sync>(
         &self,
         groups: Vec<AdmissionGroup<T>>,
     ) -> u64 {
@@ -1343,7 +1404,7 @@ impl ReadCacheNamespace {
     fn insert_groups_inner<T: Any + Send + Sync>(
         &self,
         groups: Vec<AdmissionGroup<T>>,
-        writer_warming: bool,
+        warming: bool,
     ) -> u64 {
         let scan_fill = !self.0.class.pinned() && crate::read_intent::scan();
         if groups.is_empty()
@@ -1378,11 +1439,9 @@ impl ReadCacheNamespace {
                             .lock()
                             .expect("ASSERT: cache shard poisoned");
                         let fingerprint = Core::fingerprint(key);
-                        // The doorkeeper absorbs each key's first touch in
-                        // a window, so a counter of 1 already means "seen
-                        // at least twice recently".
-                        proven |= shard.sketch_estimate(fingerprint) >= 1
-                            || shard.ghost.iter().any(|known| *known == fingerprint);
+                        if self.0.class == ReadCacheClass::Data {
+                            proven |= shard.suggests_reuse(fingerprint);
+                        }
                         !shard.map.contains_key(&key)
                     })
                     .collect();
@@ -1411,31 +1470,37 @@ impl ReadCacheNamespace {
             reject();
             return 0;
         }
-        if writer_warming && !pinned && self.0.class == ReadCacheClass::Data {
-            // Authoritative under the admission lock: recycle only DATA's
-            // own FIFO window; never borrow beyond its guaranteed share and
-            // never take a victim from an index group.
-            let limit = verified_data_limit(state.target);
-            let mut steps = ADMISSION_STEPS;
-            while (state.verified_bytes.saturating_add(added) > limit
-                || state.resident.saturating_add(added) > state.target)
-                && steps != 0
-            {
-                if !core.evict(
-                    &mut state,
-                    false,
-                    EvictionScope::VerifiedData,
-                    UnchargeCause::Admission,
-                ) {
-                    break;
-                }
-                steps -= 1;
-            }
-            if state.verified_bytes.saturating_add(added) > limit
-                || state.resident.saturating_add(added) > state.target
-            {
+        if warming && !state.can_warm_data(added) {
+            reject();
+            return 0;
+        }
+        // Idle FDs must turn over even if the common byte budget never
+        // fills. A live read owns its own Arc<File> beyond eviction. The
+        // admission lock serializes the process-wide cap across all roots.
+        if self.0.class == ReadCacheClass::StorageHandle {
+            let count = groups
+                .iter()
+                .map(|(values, _, _)| values.len())
+                .sum::<usize>();
+            let Some(limit) = crate::CONTAINER_READ_FD_CAPACITY.checked_sub(count) else {
                 reject();
                 return 0;
+            };
+            let mut steps = ADMISSION_STEPS;
+            while state.resident_handles > limit {
+                if scan_fill
+                    || steps == 0
+                    || !core.evict(
+                        &mut state,
+                        true,
+                        EvictionScope::Handles,
+                        UnchargeCause::Admission,
+                    )
+                {
+                    reject();
+                    return 0;
+                }
+                steps -= 1;
             }
         }
         if !pinned && state.resident.saturating_add(added) > state.target {
@@ -1548,6 +1613,9 @@ impl ReadCacheNamespace {
                 } else {
                     0
                 };
+                if self.0.class == ReadCacheClass::Data {
+                    self.0.counters.compressed.account(value.as_ref(), true);
+                }
                 shard.map.insert(
                     key,
                     Entry {
@@ -1566,6 +1634,9 @@ impl ReadCacheNamespace {
                 charged = true;
                 admitted += 1;
                 state.charge(self.0.class, charge);
+                if self.0.class == ReadCacheClass::StorageHandle {
+                    state.resident_handles += 1;
+                }
                 for observation in [self.0.counters.as_ref(), &core.counters] {
                     observation.resident.fetch_add(charge, Ordering::Relaxed);
                     observation.entries.fetch_add(1, Ordering::Relaxed);
@@ -1633,6 +1704,10 @@ impl ReadCacheNamespace {
             return false;
         }
         let counters = Arc::clone(&entry.allocation.counters);
+        if entry.class == ReadCacheClass::Data {
+            counters.compressed.account(entry.value.as_ref(), false);
+            counters.compressed.account(value.as_ref(), true);
+        }
         entry.value = value;
         entry.allocation = Arc::new(Allocation {
             bytes: new_bytes,
@@ -1658,20 +1733,40 @@ impl ReadCacheNamespace {
         self.0.core.remove(self.key(key));
     }
 
-    pub fn clear(&self) {
-        self.0.purge_ownership();
-    }
-
     #[must_use]
     pub fn stats(&self) -> ReadCacheStats {
         self.0.core.refresh();
         self.0.counters.snapshot()
     }
 
-    /// Cheap pre-copy eligibility for writer warming: the chunk can fit
-    /// the DATA share by recycling DATA's own window, without borrowing.
-    /// The authoritative check repeats under the admission lock on insert.
-    pub(crate) fn writer_warming_may_fit(&self, bytes: u64) -> bool {
+    /// A bounded partition has already passed its complete file audit.
+    /// Request just enough room for the decoded index within the shared
+    /// Exact/Similarity share. Scan admission still cannot evict anything.
+    pub(crate) fn prepare_audited_index(&self, batch: u64) {
+        debug_assert_eq!(self.0.class, ReadCacheClass::SimilarityPage);
+        let core = &self.0.core;
+        let Some(pool) = &core.pool else { return };
+        if !crate::read_intent::scan() || batch == 0 {
+            return;
+        }
+        core.refresh();
+        let mut state = core
+            .admission
+            .lock()
+            .expect("ASSERT: cache admission poisoned");
+        if state.pending_pool_target.is_some() {
+            return;
+        }
+        let requested = state.audited_index_growth(batch);
+        if requested != 0 {
+            let granted = pool.borrow_idle_for_index(requested, state.pinned_bytes);
+            state.target = state.target.saturating_add(granted);
+        }
+    }
+
+    /// Avoid copying speculative data when the common budget is already full.
+    /// Admission under Scan intent checks the actual charge again.
+    pub(crate) fn has_headroom(&self, bytes: u64) -> bool {
         self.0.core.refresh();
         let state = self
             .0
@@ -1679,12 +1774,32 @@ impl ReadCacheNamespace {
             .admission
             .lock()
             .expect("ASSERT: cache admission poisoned");
-        bytes <= verified_data_limit(state.target)
-            && state
-                .target
-                .saturating_sub(state.resident)
-                .saturating_add(state.verified_bytes)
-                >= bytes
+        state.target.saturating_sub(state.resident) >= bytes.saturating_add(ENTRY_BYTES)
+    }
+
+    /// Reuse hint only. The caller still verifies the complete identity,
+    /// and admission checks actual residency again under the shard lock.
+    pub(crate) fn data_reuse_likely(&self, object: ReadCacheKey) -> bool {
+        debug_assert_eq!(self.0.class, ReadCacheClass::Data);
+        let key = self.key(object);
+        let fingerprint = Core::fingerprint(key);
+        self.0.core.shards[Core::shard(key)]
+            .0
+            .lock()
+            .expect("ASSERT: cache shard poisoned")
+            .suggests_reuse(fingerprint)
+    }
+
+    /// Avoid the copy, content hash and cache compression if there is no
+    /// headroom. Admission checks the actual charge again under the lock.
+    pub(crate) fn data_warming_may_fit(&self, bytes: u64) -> bool {
+        self.0.core.refresh();
+        self.0
+            .core
+            .admission
+            .lock()
+            .expect("ASSERT: cache admission poisoned")
+            .can_warm_data(bytes.saturating_add(ENTRY_BYTES))
     }
 
     #[cfg(test)]
@@ -1829,8 +1944,12 @@ impl ReadCacheNamespace {
             .expect("ASSERT: cache pressure poisoned") = snapshot;
     }
 
-    /// Cold telemetry visits resident values without allocating a copy of the
-    /// directory. The visitor must not call back into the cache or perform I/O.
+    pub(super) fn compressed_residency(&self) -> (usize, usize) {
+        self.0.counters.compressed.bytes()
+    }
+
+    /// Full enumeration is only needed as an independent test oracle.
+    #[cfg(test)]
     pub(crate) fn visit<T: Any + Send + Sync>(&self, mut visitor: impl FnMut(&T)) {
         for slot in &self.0.core.shards {
             let shard = slot.0.lock().expect("ASSERT: cache shard poisoned");
@@ -1903,6 +2022,52 @@ impl ReadCacheNamespace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_handle_limit_is_shared_and_scan_cannot_displace_demand() {
+        let a = ReadCacheNamespace::isolated(ReadCacheClass::StorageHandle, 2 << 20);
+        let b = a.sibling(ReadCacheClass::StorageHandle);
+        let metadata = a.sibling(ReadCacheClass::StorageRange);
+        let key = |ordinal| ReadCacheKey {
+            identity: [91; 32],
+            ordinal,
+        };
+        let limit = crate::CONTAINER_READ_FD_CAPACITY as u64;
+        metadata.insert(key(1), Arc::new(13_u64), 8, 8);
+        let readers: Vec<_> = (0..limit)
+            .map(|id| {
+                let open = Arc::new(id);
+                a.insert(key(id), Arc::clone(&open), 8, 0);
+                open
+            })
+            .collect();
+        for intent in [crate::ReadIntent::Scan, crate::ReadIntent::Independent] {
+            let _scope = crate::ReadIntentScope::enter(intent);
+            b.insert(key(0), Arc::new(7_u64), 8, 0);
+            assert_eq!(b.stats().entries, 0);
+            assert_eq!(a.stats().entries, limit);
+        }
+        b.insert(key(0), Arc::new(7_u64), 8, 0);
+        assert_eq!(b.stats().entries, 1);
+        assert_eq!(a.stats().entries, limit - 1);
+        assert_eq!(
+            readers.iter().filter(|v| Arc::strong_count(v) == 1).count(),
+            1
+        );
+        assert_eq!(*metadata.get::<u64>(key(1)).unwrap(), 13);
+        b.remove(key(0));
+        {
+            let _scope = crate::ReadIntentScope::enter(crate::ReadIntent::Scan);
+            b.insert(key(1), Arc::new(8_u64), 8, 0);
+        }
+        assert_eq!(b.stats().entries, 1);
+        drop(a);
+        for id in 2..=limit {
+            b.insert(key(id), Arc::new(id), 8, 0);
+        }
+        assert_eq!(b.stats().entries, limit);
+        assert_eq!(b.stats().admission_evictions, 0);
+    }
+
     #[test]
     fn shared_misses_propagate_success_and_errors_without_sharing_independent_reads() {
         use std::sync::mpsc;
@@ -2135,6 +2300,73 @@ mod tests {
     }
 
     #[test]
+    fn audit_growth_only_covers_the_missing_share_of_one_partition() {
+        let mut state = Admission {
+            target: 100 << 20,
+            protected_bytes: 20 << 20,
+            similarity_bytes: 42 << 20,
+            ..Admission::default()
+        };
+        assert_eq!(state.audited_index_growth(8 << 20), 0);
+        assert_eq!(state.audited_index_growth(15 << 20), 10 << 20);
+        state.similarity_bytes = 80 << 20;
+        assert_eq!(state.audited_index_growth(7 << 20), 10 << 20);
+    }
+
+    #[test]
+    fn a_stream_cannot_push_similarity_out_of_idle_exact_space() {
+        let charge = 4096 + ENTRY_BYTES;
+        let data = ReadCacheNamespace::isolated(ReadCacheClass::Data, 100 * charge);
+        let exact = data.sibling(ReadCacheClass::ExactPage);
+        let similarity = data.sibling(ReadCacheClass::SimilarityPage);
+        let other = data.sibling(ReadCacheClass::StorageRange);
+        let fill = |cache: &ReadCacheNamespace, range| {
+            for i in range {
+                cache.insert(key(i), Arc::new(i), 4096, 4096);
+            }
+        };
+        fill(&exact, 0..10);
+        fill(&similarity, 0..60);
+        fill(&other, 0..10);
+        fill(&data, 0..400);
+        fill(&other, 10..110);
+        assert_eq!(data.stats().resident_bytes, 20 * charge);
+        assert_eq!(other.stats().resident_bytes, 10 * charge);
+        assert_eq!(similarity.stats().resident_bytes, 60 * charge);
+        assert_eq!(data.protected_resident_bytes(), 10 * charge);
+        assert_eq!(data.common_resident_bytes(), 100 * charge);
+
+        fill(&exact, 10..70);
+        assert_eq!(exact.stats().evictions, 0);
+        assert_eq!(similarity.stats().entries, 0);
+        assert_eq!(data.protected_resident_bytes(), 70 * charge);
+        assert_eq!(data.common_resident_bytes(), 100 * charge);
+        fill(&similarity, 60..100);
+        assert_eq!(data.protected_resident_bytes(), 70 * charge);
+        assert_eq!(data.common_resident_bytes(), 100 * charge);
+    }
+
+    #[test]
+    fn similarity_releases_its_loan_under_pressure_and_on_namespace_drop() {
+        let charge = 4096 + ENTRY_BYTES;
+        let exact = ReadCacheNamespace::isolated(ReadCacheClass::ExactPage, 100 * charge);
+        let similarity = exact.sibling(ReadCacheClass::SimilarityPage);
+        for i in 0..70 {
+            similarity.insert(key(i), Arc::new(i), 4096, 4096);
+        }
+        for i in 0..30 {
+            exact.insert(key(i), Arc::new(i), 4096, 4096);
+        }
+        exact.set_capacity(40 * charge);
+        assert_eq!(similarity.stats().resident_bytes, 10 * charge);
+        assert_eq!(exact.protected_resident_bytes(), 30 * charge);
+        drop(similarity);
+        assert_eq!(exact.common_resident_bytes(), 30 * charge);
+        exact.set_capacity(0);
+        assert_eq!(exact.common_resident_bytes(), 0);
+    }
+
+    #[test]
     fn protected_exact_admission_leaves_room_for_other_acceleration() {
         let charge = 4096 + ENTRY_BYTES;
         let common = ReadCacheNamespace::isolated(ReadCacheClass::Data, 100 * charge);
@@ -2329,7 +2561,20 @@ mod tests {
     }
 
     #[test]
-    fn writer_warming_recycles_only_the_data_share() {
+    fn maintenance_scan_reads_without_earning_demand_credit() {
+        let pages = ReadCacheNamespace::isolated(ReadCacheClass::SimilarityPage, 65536);
+        pages.insert(key(1), Arc::new(1_u32), 4096, 4096);
+        {
+            let _scan = crate::ReadIntentScope::enter(crate::ReadIntent::Scan);
+            assert!(pages.get::<u32>(key(1)).is_some());
+        }
+        assert_eq!(pages.credit(key(1)), 0);
+        assert!(pages.get::<u32>(key(1)).is_some());
+        assert!(pages.credit(key(1)) > 0);
+    }
+
+    #[test]
+    fn writer_warming_fills_only_free_data_capacity() {
         let charge = 4096 + ENTRY_BYTES;
         let data = ReadCacheNamespace::isolated(ReadCacheClass::Data, 100 * charge);
         let similarity = data.sibling(ReadCacheClass::SimilarityPage);
@@ -2342,20 +2587,27 @@ mod tests {
             );
         }
         for ordinal in 0..60 {
-            let admitted = data.insert_groups_writer_warming(vec![(
+            let admitted = data.insert_groups_warming(vec![(
                 vec![(key(ordinal), Arc::new(vec![9_u8; 4096]), 4096)],
                 4096,
             )]);
-            assert_eq!(admitted, 1);
+            assert_eq!(admitted, u64::from(ordinal < 20));
         }
-        // DATA share is 20% of the 100-entry target: 60 warmed chunks must
-        // FIFO-recycle inside at most 20 resident entries (plus one
-        // boundary entry), while every similarity page stays resident.
-        assert!(
-            data.stats().resident_bytes <= 21 * charge,
-            "writer warming borrowed beyond the DATA share: {}",
-            data.stats().resident_bytes
+        assert_eq!(data.stats().entries, 20);
+        assert_eq!(data.stats().evictions, 0);
+        assert!(!data.data_warming_may_fit(4096));
+        // Real demand can still use otherwise-idle memory. A later write
+        // must never shrink this borrowed capacity back to the floor.
+        data.insert(key(100), Arc::new(vec![1_u8; 4096]), 4096, 4096);
+        assert_eq!(
+            data.insert_groups_warming(vec![(
+                vec![(key(101), Arc::new(vec![2_u8; 4096]), 4096)],
+                4096,
+            )]),
+            0
         );
+        assert_eq!(data.stats().entries, 21);
+        assert_eq!(data.stats().evictions, 0);
         for ordinal in 0..10 {
             assert!(
                 similarity.peek::<Vec<u8>>(key(10_000 + ordinal)).is_some(),
@@ -2507,6 +2759,23 @@ mod tests {
         data.insert(key(9), Arc::new(vec![8_u8; 4096]), 4096, 4096);
         assert_eq!(*data.get::<Vec<u8>>(key(9)).unwrap(), vec![8; 4096]);
         assert_eq!(data.stats().entries, 4);
+    }
+
+    #[test]
+    fn ghost_history_recycles_only_the_oldest_colliding_hint() {
+        let mut shard = Entries::default();
+        let stride = (SHARDS * GHOST_SETS) as u64;
+        for index in 1..=5 {
+            shard.ghost_remember(index * stride);
+        }
+        assert!(!shard.ghost_contains(0));
+        assert!(!shard.ghost_contains(stride));
+        assert!(shard.ghost_take(3 * stride));
+        assert!(!shard.ghost_take(3 * stride));
+        shard.ghost_remember(6 * stride);
+        for index in [2, 4, 5, 6] {
+            assert!(shard.ghost_contains(index * stride));
+        }
     }
 
     #[test]

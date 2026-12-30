@@ -232,16 +232,6 @@ impl ReductionRuntime {
             maximum_inflight_bytes,
         })
     }
-
-    #[must_use]
-    pub const fn workers(self) -> NonZeroUsize {
-        self.workers
-    }
-
-    #[must_use]
-    pub const fn maximum_inflight_bytes(self) -> usize {
-        self.maximum_inflight_bytes
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

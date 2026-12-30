@@ -8,8 +8,8 @@ fn dictionary_identity_changes_with_exact_bytes() {
         .expect("second dictionary is valid");
 
     assert_ne!(first.id(), second.id());
-    assert_eq!(first.len(), first.bytes().len());
     assert_eq!(first.bytes(), b"dictionary version one");
+    assert_eq!(second.bytes(), b"dictionary version two");
 }
 
 #[test]
@@ -36,8 +36,8 @@ fn version_one_training_is_deterministic() {
 
     assert_eq!(first.id(), second.id());
     assert_eq!(first.bytes(), second.bytes());
-    assert!(!first.bytes().is_empty());
-    assert!(first.len() <= 4_096);
+    assert_ne!(first.bytes(), []);
+    assert!(first.bytes().len() <= 4_096);
 }
 
 #[test]

@@ -225,7 +225,7 @@ fn audit_named_inner<I: StorageIo>(
             .row_offset(ordinal)
             .ok_or(MetadataMarkFormatError::RowCountMismatch)?;
         let bytes = storage.read_exact_at(name, offset, length)?;
-        for row in bytes.chunks_exact(METADATA_MARK_CATALOG_ROW_BYTES) {
+        for row in bytes.as_chunks::<METADATA_MARK_CATALOG_ROW_BYTES>().0 {
             let object_id = audit.push(row)?;
             if let Some(rows) = rows.as_mut() {
                 rows.push(object_id);

@@ -3,6 +3,9 @@ set -euo pipefail
 
 workspace=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 artifact_root="${FASTDUP_ARTIFACT_ROOT:-$workspace/.artifacts}"
+if [[ "$artifact_root" != /* ]]; then
+    artifact_root="$PWD/$artifact_root"
+fi
 package_root="$artifact_root/package"
 rpmbuild_root="$artifact_root/rpmbuild"
 stage_root="$package_root/fastdup-0.8.1"
@@ -14,7 +17,7 @@ samba_sha256=593a43ddd0d57902237dfa76888f7b02cb7fc7747111369cb31e126db4836b9f
 
 export CARGO_TARGET_DIR="$artifact_root/target"
 export TMPDIR="$artifact_root/tmp"
-mkdir -p "$TMPDIR" "$package_root" \
+mkdir -p "$TMPDIR" "$workspace/.artifacts/tmp" "$package_root" \
     "$artifact_root/downloads" "$artifact_root/samba-vfs-fastdup" \
     "$rpmbuild_root/BUILD" "$rpmbuild_root/BUILDROOT" \
     "$rpmbuild_root/RPMS" "$rpmbuild_root/SOURCES" \
@@ -42,9 +45,13 @@ else
     echo "npm not found; using the checked-in WebUI dist tree" >&2
 fi
 
-cargo build --manifest-path "$workspace/Cargo.toml" --locked --release --bins \
-    -p fastdup-appliance \
-    -p fastdup-control
+# Rustup resolves rust-toolchain.toml from Cargo's working directory.
+(
+    cd "$workspace"
+    cargo build --locked --release --bins \
+        -p fastdup-appliance \
+        -p fastdup-control
+)
 
 if [ ! -f "$samba_archive" ]; then
     curl --fail --location --proto '=https' --tlsv1.2 \

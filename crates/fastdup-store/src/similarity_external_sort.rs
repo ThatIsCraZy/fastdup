@@ -419,7 +419,6 @@ pub(crate) fn stream_partition_vectors<I: StorageIo>(
     entries: &[SimilarityIndexEntry],
     references: &[SimilarityBucketReference],
 ) -> Result<SimilarityIndexRunDescriptor, SimilarityIndexStoreError> {
-    ensure_object(storage, output_name)?;
     let mut encoder = SimilarityIndexRunStreamEncoder::new(layout)?;
     let page_bytes = u64::try_from(SIMILARITY_INDEX_PAGE_BYTES)
         .map_err(|_| SimilarityIndexStoreError::CounterOverflow)?;
@@ -451,8 +450,7 @@ pub(crate) fn stream_partition_vectors<I: StorageIo>(
     if offset != descriptor.file_length() {
         return Err(SimilarityIndexStoreError::IdentityMismatch);
     }
-    output.finish(storage, output_name)?;
-    storage.set_len(output_name, offset)?;
+    output.finish(storage, output_name, offset)?;
     Ok(descriptor)
 }
 
@@ -676,14 +674,6 @@ where
             .ok_or(SimilarityIndexStoreError::CounterOverflow)?;
     }
     Ok((writer.finish()?, bucket_count))
-}
-
-fn ensure_object<I: StorageIo>(storage: &I, name: &str) -> io::Result<()> {
-    match storage.create_new(name) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn remove_if_present<I: StorageIo>(storage: &I, name: &str) -> io::Result<()> {
@@ -1048,7 +1038,7 @@ impl<'a, I: StorageIo> RandomEntryReader<'a, I> {
             self.decoded
                 .try_reserve(count)
                 .map_err(|_| SimilarityIndexStoreError::OutOfMemory)?;
-            for bytes in bytes.chunks_exact(ENTRY_SPOOL_BYTES) {
+            for bytes in bytes.as_chunks::<ENTRY_SPOOL_BYTES>().0 {
                 self.decoded.push(EntryRecord::decode(bytes)?);
             }
             if self.decoded.len() != count {
@@ -1136,7 +1126,11 @@ mod tests {
         );
         assert_eq!(
             writes,
-            2 + 2 * (descriptor.file_length() as usize).div_ceil(1024 * 1024)
+            1 + 2
+                * (usize::try_from(descriptor.file_length())
+                    .unwrap()
+                    .div_ceil(1024 * 1024)
+                    - 1)
         );
         let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
         assert_eq!(storage.read("partition").unwrap(), run.encode().unwrap());

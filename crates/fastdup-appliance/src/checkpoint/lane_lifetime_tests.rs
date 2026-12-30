@@ -112,7 +112,7 @@ fn assert_file(namespace: &Namespace, inode: InodeId, expected: &[u8]) {
     else {
         panic!("expected EOF")
     };
-    assert!(eof.is_empty());
+    assert_eq!(eof, [] as [u8; 0]);
 }
 
 fn assert_recovered(

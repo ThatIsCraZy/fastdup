@@ -50,7 +50,7 @@ fn fixture_using_with_seed(
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            state as u8
+            state.to_le_bytes()[0]
         })
         .collect();
     containers.publish_raw(id(31), 1, &[&base]).unwrap();
@@ -64,7 +64,7 @@ fn fixture_using_with_seed(
         let structure = containers.read_structure(id(32)).unwrap();
         assert_eq!(
             structure.chunks()[0].dependency,
-            Some((ChunkId::of(&base), base.len() as u32))
+            Some((ChunkId::of(&base), u32::try_from(base.len()).unwrap()))
         );
     }
     let generations = GenerationRepository::new(metadata.clone(), checkpoint_policy_set());
@@ -114,7 +114,7 @@ fn structural_graph_recovery_reads_no_container_payload_and_keeps_demand_verific
             .pop()
             .unwrap()
             .into_file()
-            .read_at(0, payload.len() as u32)
+            .read_at(0, u32::try_from(payload.len()).unwrap())
             .unwrap(),
         payload
     );
@@ -312,7 +312,7 @@ fn initial_scrub_discharges_required_chunks_only_after_full_dependent_verificati
             .pop()
             .unwrap()
             .into_file()
-            .read_at(0, payload.len() as u32)
+            .read_at(0, u32::try_from(payload.len()).unwrap())
             .unwrap(),
         payload
     );
@@ -394,7 +394,7 @@ fn every_committed_mount_recovery_fault_preserves_the_selected_commit() {
                     .pop()
                     .unwrap()
                     .into_file()
-                    .read_at(0, payload.len() as u32)
+                    .read_at(0, u32::try_from(payload.len()).unwrap())
                     .unwrap(),
                 payload
             );
@@ -413,14 +413,12 @@ fn missing_newest_metadata_fails_before_wal_tail_repair_or_rollback() {
         .unwrap()
         .unwrap();
     let object = recovered.generation().record().namespace_root();
-    let name = format!(
-        "{}.fdm",
-        object
-            .bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
+    let mut name = String::new();
+    for byte in object.bytes() {
+        use std::fmt::Write as _;
+        write!(&mut name, "{byte:02x}").unwrap();
+    }
+    name.push_str(".fdm");
     metadata.remove_file(&name).unwrap();
     add_torn_tail(&metadata);
     let before = metadata.operation_count();

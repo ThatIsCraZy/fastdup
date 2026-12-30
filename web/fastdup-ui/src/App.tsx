@@ -34,7 +34,6 @@ import {
   CheckCircle2,
   ChevronDown,
   CircleGauge,
-  Clock3,
   Cpu,
   Database,
   FileStack,
@@ -45,8 +44,6 @@ import {
   LockKeyhole,
   LoaderCircle,
   LogOut,
-  MemoryStick,
-  Network,
   Pencil,
   Play,
   Plus,
@@ -2113,7 +2110,7 @@ function SmallFileQuotaNotice({ telemetry }: { telemetry: TelemetrySnapshot }) {
 }
 
 function Application() {
-  const { t, locale, language, setLanguage } = useI18n();
+  const { t, language, setLanguage } = useI18n();
   const [active, setActive] = useState("Übersicht");
   const workspaceScroll = useRef<HTMLElement>(null);
   useEffect(() => { if (workspaceScroll.current) workspaceScroll.current.scrollTop = 0; }, [active]);

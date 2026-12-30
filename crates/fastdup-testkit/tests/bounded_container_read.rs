@@ -690,3 +690,69 @@ fn a_resident_image_rebuilds_an_unadmitted_envelope_view() {
     assert_eq!(cache.entry_count(), 0, "pressure still refuses admission");
     assert_eq!(cache.hits(), 0);
 }
+
+#[test]
+fn active_location_audit_groups_neighboring_records_and_still_detects_damage() {
+    let data = MemoryStorageIo::new();
+    let containers = ContainerRepository::new(data.clone());
+    let id = ContainerId::new([0xc3; 16]).unwrap();
+    let payloads: Vec<_> = (0..96_u8).map(|value| vec![value; 4096]).collect();
+    let chunks: Vec<_> = payloads.iter().map(Vec::as_slice).collect();
+    containers.publish_raw(id, 1, &chunks).unwrap();
+    let container = containers.read(id).unwrap();
+    let entries: Vec<_> = container
+        .locations()
+        .iter()
+        .copied()
+        .map(|location| ExactIndexEntry::from_verified(location).unwrap())
+        .collect();
+    let damaged = entries[49].location();
+    let indexes = ExactIndexRunRepository::new(MemoryStorageIo::new());
+    indexes
+        .append_level_zero(ExactIndexProfileId::new([0xc4; 32]).unwrap(), entries)
+        .unwrap();
+
+    let before = data.operation_count();
+    let result = indexes
+        .audit_active_locations(&containers)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.active_locations(), 96);
+    assert_eq!(
+        &data.operations()[before..],
+        &[
+            StorageOperation::ObjectLen,
+            StorageOperation::ReadExactAt,
+            StorageOperation::ReadExactAt,
+            StorageOperation::ReadExactAt,
+        ],
+        "one envelope and a single contiguous DATA read"
+    );
+    let name = format!("{}.fdc", "c3".repeat(16));
+    let offset = damaged.record_offset() + 192;
+    let byte = data.read_exact_at(&name, offset, 1).unwrap()[0];
+    data.write_at(&name, offset, &[byte ^ 1]).unwrap();
+    assert!(indexes.audit_active_locations(&containers).is_err());
+}
+
+#[test]
+fn cold_misdirected_envelope_fails_without_poisoning_the_descriptor_cache() {
+    let data = MemoryStorageIo::new();
+    let writer = ContainerRepository::new(data.clone());
+    let first = ContainerId::new([0xc5; 16]).unwrap();
+    let second = ContainerId::new([0xc6; 16]).unwrap();
+    writer.publish_raw(first, 1, &[b"first"]).unwrap();
+    writer.publish_raw(second, 2, &[b"other"]).unwrap();
+    let entry = ExactIndexEntry::from_verified(writer.read(first).unwrap().locations()[0]).unwrap();
+    let name = format!("{}.fdc", "c5".repeat(16));
+    let original = data.read(&name).unwrap();
+    let wrong = data.read(&format!("{}.fdc", "c6".repeat(16))).unwrap();
+    data.write_at(&name, 0, &wrong).unwrap();
+    let reader = ContainerRepository::new(data.clone());
+    assert!(matches!(
+        reader.read_verified_location(entry),
+        Err(StoreError::ExactLocationMismatch)
+    ));
+    data.write_at(&name, 0, &original).unwrap();
+    assert_eq!(reader.read_verified_location(entry).unwrap(), b"first");
+}

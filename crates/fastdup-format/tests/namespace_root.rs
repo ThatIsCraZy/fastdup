@@ -169,6 +169,25 @@ fn changing_one_inode_replaces_exactly_one_namespace_shard() {
         after.shards().len(),
         "a value-only edit must not repartition the Namespace"
     );
+
+    // The replacement is valid in isolation, has the same record count and
+    // starts with the same key. Only the identity in the old root rejects it.
+    let substituted = before
+        .shards()
+        .iter()
+        .zip(after.shards())
+        .map(|(old, new)| (old.object_id(), new.bytes().to_vec()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        NamespaceRoot::decode_graph(before.root(), &substituted),
+        Err(MetadataFormatError::ObjectIdMismatch)
+    );
+    assert!(matches!(
+        NamespaceGraphRoot::decode(before.root())
+            .unwrap()
+            .decode_gc_graph_with_shards(&substituted),
+        Err(MetadataFormatError::ObjectIdMismatch)
+    ));
 }
 
 #[test]

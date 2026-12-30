@@ -1,11 +1,30 @@
 use fastdup_format::{
     MANIFEST_CHILD_RANGE_BYTES, MANIFEST_INNER_HEADER_BYTES, METADATA_HEADER_BYTES,
-    ManifestChildRange, ManifestInnerNode, ManifestInnerNodeError, MetadataObjectId,
-    MetadataObjectKind, metadata_object_kind,
+    ManifestChildRange, ManifestInnerNode, ManifestInnerNodeError, ManifestLeaf, MetadataObjectId,
+    MetadataObjectKind, VerifiedMetadataObject, metadata_object_kind,
 };
 
 fn object_id(byte: u8) -> MetadataObjectId {
     MetadataObjectId::new([byte; 32]).expect("fixture object ID is nonzero")
+}
+
+#[test]
+fn verified_manifest_envelopes_keep_identity_and_reject_cross_kind_decoding() {
+    let node = worked_node();
+    let (inner, inner_id) = node.encode_with_id().unwrap();
+    let verified = VerifiedMetadataObject::decode(&inner).unwrap();
+    assert_eq!(verified.id(), inner_id);
+    assert_eq!(ManifestInnerNode::decode_verified(verified), Ok(node));
+    assert!(ManifestLeaf::decode_verified(verified).is_err());
+
+    let leaf = ManifestLeaf::new(0, vec![]).unwrap();
+    let (mut bytes, leaf_id) = leaf.encode_with_id().unwrap();
+    let verified = VerifiedMetadataObject::decode(&bytes).unwrap();
+    assert_eq!(verified.id(), leaf_id);
+    assert_eq!(ManifestLeaf::decode_verified(verified), Ok(leaf));
+    assert!(ManifestInnerNode::decode_verified(verified).is_err());
+    bytes[METADATA_HEADER_BYTES] ^= 1;
+    assert!(VerifiedMetadataObject::decode(&bytes).is_err());
 }
 
 #[test]

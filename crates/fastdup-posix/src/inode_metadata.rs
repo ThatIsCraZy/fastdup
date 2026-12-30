@@ -144,7 +144,6 @@ impl InodeMetadata {
         self.file_flags & FS_IMMUTABLE_FL != 0
     }
 
-    #[must_use]
     pub fn xattrs(&self) -> impl ExactSizeIterator<Item = ExtendedAttribute> + '_ {
         self.xattrs.iter().map(|(name, value)| ExtendedAttribute {
             name: name.clone(),
@@ -310,7 +309,7 @@ fn validate_acl(value: &[u8]) -> Result<(), PosixError> {
     let mut named_users = BTreeMap::new();
     let mut named_groups = BTreeMap::new();
     let mut previous_order = None;
-    for entry in value[4..].chunks_exact(8) {
+    for entry in value[4..].as_chunks::<8>().0 {
         let tag = u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag"));
         let permissions =
             u16::from_le_bytes(entry[2..4].try_into().expect("fixed ACL permission field"));
@@ -355,7 +354,7 @@ fn access_acl_mode(value: &[u8]) -> Result<u16, PosixError> {
     let mut group = None;
     let mut mask = None;
     let mut other = None;
-    for entry in value[4..].chunks_exact(8) {
+    for entry in value[4..].as_chunks::<8>().0 {
         let tag = u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag"));
         let permissions =
             u16::from_le_bytes(entry[2..4].try_into().expect("fixed ACL permission field"));
@@ -377,11 +376,11 @@ fn access_acl_mode(value: &[u8]) -> Result<u16, PosixError> {
 
 fn masked_acl(value: &[u8], mode: u16) -> Result<Vec<u8>, PosixError> {
     validate_acl(value)?;
-    let has_mask = value[4..].chunks_exact(8).any(|entry| {
+    let has_mask = value[4..].as_chunks::<8>().0.iter().any(|entry| {
         u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag")) == ACL_MASK
     });
     let mut inherited = value.to_vec();
-    for entry in inherited[4..].chunks_exact_mut(8) {
+    for entry in inherited[4..].as_chunks_mut::<8>().0 {
         let tag = u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag"));
         let requested = match tag {
             ACL_USER_OBJ => Some((mode >> 6) & 0o7),
@@ -401,10 +400,10 @@ fn masked_acl(value: &[u8], mode: u16) -> Result<Vec<u8>, PosixError> {
 
 fn rewrite_acl_mode(value: &mut [u8], mode: u16) -> Result<(), PosixError> {
     validate_acl(value)?;
-    let has_mask = value[4..].chunks_exact(8).any(|entry| {
+    let has_mask = value[4..].as_chunks::<8>().0.iter().any(|entry| {
         u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag")) == ACL_MASK
     });
-    for entry in value[4..].chunks_exact_mut(8) {
+    for entry in value[4..].as_chunks_mut::<8>().0 {
         let tag = u16::from_le_bytes(entry[0..2].try_into().expect("fixed ACL tag"));
         let permissions = match tag {
             ACL_USER_OBJ => Some((mode >> 6) & 0o7),

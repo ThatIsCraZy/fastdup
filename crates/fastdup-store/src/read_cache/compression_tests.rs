@@ -41,6 +41,13 @@ fn compressed_entries_are_self_contained_and_survive_cache_purge_as_owned_views(
         status.compressed_resident_bytes() + 512
     );
     let id = original.chunk_id();
+    let retained = cache
+        .unified
+        .peek::<CachedPayload>(crate::ReadCacheKey {
+            identity: id.bytes(),
+            ordinal: 65536,
+        })
+        .unwrap();
     drop(original);
     let hit = cache.get(id, 65536).unwrap();
     assert_eq!(hit.as_slice(), &vec![31; 65536]);
@@ -50,6 +57,7 @@ fn compressed_entries_are_self_contained_and_survive_cache_purge_as_owned_views(
     assert_eq!(cache.status().compressed_resident_bytes(), 0);
     assert_eq!(cache.status().compressed_logical_bytes(), 0);
     assert_eq!(cache.status().resident_bytes(), 0);
+    assert!(matches!(retained.as_ref(), CachedPayload::Compressed(_)));
     assert_eq!(hit.as_slice(), &vec![31; 65536]);
     assert_eq!(cache.status().codec_working_bytes(), 0);
 }
@@ -124,6 +132,12 @@ fn shared_record_views_are_compacted_without_retaining_the_large_decoded_owner()
     let cache = cache();
     let group = super::reclamation_tests::shared_group();
     cache.admit_decoded_group(group.clone());
+    let before = cache.status();
+    cache.admit_decoded_group(group.clone());
+    assert_eq!(
+        cache.status().compression_attempts(),
+        before.compression_attempts()
+    );
     assert!(cache.status().resident_bytes() < group[0].backing_allocation_bytes() / 4);
     for value in &group {
         assert_eq!(
@@ -236,4 +250,30 @@ fn hot_promotion_never_evicts_other_entries_to_save_codec_cpu() {
     assert_eq!(cache.status().evictions(), before);
     assert_eq!(cache.status().resident_bytes(), resident);
     assert_eq!(cache.status().misses(), 0);
+}
+
+#[test]
+fn same_location_key_does_not_prove_a_different_chunk_or_transition() {
+    use fastdup_format::{ContainerId, ExactIndexEntry, SealedContainer};
+    let cache = cache();
+    let encoded = SealedContainer::encode(
+        ContainerId::new([0xab; 16]).unwrap(),
+        9,
+        &[&[3; 16_384], &[4; 16_384]],
+    )
+    .unwrap();
+    let container = SealedContainer::decode(&encoded).unwrap();
+    let one = ExactIndexEntry::from_verified(container.locations()[0]).unwrap();
+    let two = ExactIndexEntry::from_verified(container.locations()[1]).unwrap();
+    let wrong =
+        ExactIndexEntry::active(two.chunk_id(), two.logical_length(), one.location()).unwrap();
+    assert_eq!(location_proof_key(one), location_proof_key(wrong));
+    assert_ne!(location_proof_key(one), location_proof_key(two));
+    cache.admit_verified_location(one);
+    assert!(cache.has_verified_location(one));
+    assert!(!cache.has_verified_location(wrong));
+    assert!(!cache.has_verified_location(ExactIndexEntry::retiring(one).unwrap()));
+    assert!(!cache.has_verified_location(two));
+    let _scope = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
+    assert!(!cache.has_verified_location(one));
 }

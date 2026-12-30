@@ -586,6 +586,41 @@ fn every_mixed_shrink_fault_recovers_the_previous_or_complete_header_and_cut() {
     check_truncate_faults(true);
 }
 
+fn truncate_predecessor(
+    appliance: &DurableNamespace<MemoryStorageIo, MemoryStorageIo>,
+    previous_size: u64,
+    truncated_size: u64,
+    rewrite_header: bool,
+) -> InodeId {
+    let (inode, handle) = seed_truncate_predecessor(appliance, previous_size);
+    appliance
+        .namespace()
+        .dispatch(
+            CALLER,
+            Operation::SetLength {
+                inode,
+                handle: Some(handle),
+                length: truncated_size,
+            },
+        )
+        .expect("truncate predecessor");
+    if rewrite_header {
+        appliance
+            .namespace()
+            .dispatch(
+                CALLER,
+                Operation::Write {
+                    inode,
+                    handle,
+                    offset: 0,
+                    data: b"HEAD",
+                },
+            )
+            .unwrap();
+    }
+    inode
+}
+
 fn check_truncate_faults(rewrite_header: bool) {
     const PREVIOUS_SIZE: u64 = 1_048_576;
     let _independent = ReadIntentScope::enter(ReadIntent::Independent);
@@ -593,32 +628,7 @@ fn check_truncate_faults(rewrite_header: bool) {
     let probe_metadata = MemoryStorageIo::new();
     let probe_containers = MemoryStorageIo::new();
     let probe = open(probe_metadata.clone(), probe_containers);
-    let (probe_inode, probe_handle) = seed_truncate_predecessor(&probe, PREVIOUS_SIZE);
-    probe
-        .namespace()
-        .dispatch(
-            CALLER,
-            Operation::SetLength {
-                inode: probe_inode,
-                handle: Some(probe_handle),
-                length: truncated_size,
-            },
-        )
-        .expect("truncate probe predecessor");
-    if rewrite_header {
-        probe
-            .namespace()
-            .dispatch(
-                CALLER,
-                Operation::Write {
-                    inode: probe_inode,
-                    handle: probe_handle,
-                    offset: 0,
-                    data: b"HEAD",
-                },
-            )
-            .unwrap();
-    }
+    truncate_predecessor(&probe, PREVIOUS_SIZE, truncated_size, rewrite_header);
     let baseline = probe_metadata.operation_count();
     probe
         .checkpoint()
@@ -637,32 +647,8 @@ fn check_truncate_faults(rewrite_header: bool) {
             };
             let containers = MemoryStorageIo::new();
             let appliance = open(metadata.clone(), containers.clone());
-            let (inode, handle) = seed_truncate_predecessor(&appliance, PREVIOUS_SIZE);
-            appliance
-                .namespace()
-                .dispatch(
-                    CALLER,
-                    Operation::SetLength {
-                        inode,
-                        handle: Some(handle),
-                        length: truncated_size,
-                    },
-                )
-                .expect("truncate injected predecessor");
-            if rewrite_header {
-                appliance
-                    .namespace()
-                    .dispatch(
-                        CALLER,
-                        Operation::Write {
-                            inode,
-                            handle,
-                            offset: 0,
-                            data: b"HEAD",
-                        },
-                    )
-                    .unwrap();
-            }
+            let inode =
+                truncate_predecessor(&appliance, PREVIOUS_SIZE, truncated_size, rewrite_header);
             assert!(
                 appliance.checkpoint().is_err(),
                 "truncate fault relative={relative} after={fail_after} unexpectedly returned success"
@@ -1145,6 +1131,15 @@ fn assert_veeam_clone_sequence_with_target(ranges: &[(u64, u64, u64)], dirty_tar
     drop(appliance);
     metadata.crash();
     containers.crash();
+    assert_recovered_clone(metadata, containers, target_inode, &expected);
+}
+
+fn assert_recovered_clone(
+    metadata: MemoryStorageIo,
+    containers: MemoryStorageIo,
+    target_inode: InodeId,
+    expected: &[u8],
+) {
     let recovered = recover_mount(
         NamespaceConfig::default(),
         &GenerationRepository::new(metadata, policy()),
@@ -1801,7 +1796,6 @@ fn policy() -> PolicySetId {
 
 #[test]
 fn every_mixed_growth_checkpoint_fault_recovers_one_complete_layout() {
-    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     fn change(
         appliance: &DurableNamespace<MemoryStorageIo, MemoryStorageIo>,
         inode: InodeId,
@@ -1823,6 +1817,7 @@ fn every_mixed_growth_checkpoint_fault_recovers_one_complete_layout() {
                 .unwrap();
         }
     }
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     for tail_offset in [4094, 4096, 8192] {
         let probe_metadata = MemoryStorageIo::new();
         let probe_data = MemoryStorageIo::new();
@@ -1876,11 +1871,17 @@ fn every_mixed_growth_checkpoint_fault_recovers_one_complete_layout() {
                 expected[..PAYLOAD.len()].copy_from_slice(PAYLOAD);
                 if complete {
                     expected[..4].copy_from_slice(b"HEAD");
-                    expected.resize(tail_offset as usize + 4, 0);
-                    expected[tail_offset as usize..].copy_from_slice(b"TAIL");
+                    expected.resize(usize::try_from(tail_offset).unwrap() + 4, 0);
+                    expected[usize::try_from(tail_offset).unwrap()..].copy_from_slice(b"TAIL");
                 }
                 assert_eq!(
-                    read_range(&recovered, inode, handle, 0, tail_offset as u32 + 4),
+                    read_range(
+                        &recovered,
+                        inode,
+                        handle,
+                        0,
+                        u32::try_from(tail_offset).unwrap() + 4
+                    ),
                     expected,
                     "tail_offset={tail_offset} fault={relative} after={after}"
                 );

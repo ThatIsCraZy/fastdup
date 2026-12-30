@@ -401,6 +401,7 @@ enum VectorDecision {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::cast_ptr_alignment)]
+#[inline]
 unsafe fn classify_avx2_bmi2(
     previous: *const u8,
     current: *const u8,
@@ -430,7 +431,11 @@ unsafe fn classify_avx2_bmi2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-#[inline]
+#[allow(
+    clippy::inline_always,
+    reason = "avoid one out-of-line mask classifier per 32 bytes"
+)]
+#[inline(always)]
 fn classify_masks(
     greater: u32,
     lesser: u32,
@@ -569,7 +574,7 @@ mod tests {
         assert!(avx512_available());
         for fixture in [0, 1] {
             let mut state = 0x1234_5678_9abc_def0u64;
-            let bytes: Vec<u8> = (0..262144)
+            let bytes: Vec<u8> = (0..262_144)
                 .map(|_| {
                     state ^= state << 13;
                     state ^= state >> 7;

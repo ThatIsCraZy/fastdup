@@ -299,7 +299,6 @@ pub struct CheckpointMetrics {
     pub(super) recipe_reuse_chunks: u64,
     pub(super) recipe_reuse_bytes: u64,
     pub(super) checkpoint_rechunk_bytes: u64,
-    pub(super) drain_merged_chunks: u64,
     pub(super) drain_merged_bytes: u64,
 }
 
@@ -453,11 +452,6 @@ impl CheckpointMetrics {
     }
 
     #[must_use]
-    pub const fn drain_merged_chunks(self) -> u64 {
-        self.drain_merged_chunks
-    }
-
-    #[must_use]
     pub const fn drain_merged_bytes(self) -> u64 {
         self.drain_merged_bytes
     }
@@ -486,7 +480,6 @@ impl CheckpointMetrics {
         self.recipe_reuse_chunks = reduction.recipe_reuse_chunks;
         self.recipe_reuse_bytes = reduction.recipe_reuse_bytes;
         self.checkpoint_rechunk_bytes = reduction.checkpoint_rechunk_bytes;
-        self.drain_merged_chunks = reduction.drain_merged_chunks;
         self.drain_merged_bytes = reduction.drain_merged_bytes;
     }
 }
@@ -534,7 +527,6 @@ pub(super) struct CheckpointReductionMetrics {
     pub(super) recipe_reuse_chunks: u64,
     pub(super) recipe_reuse_bytes: u64,
     pub(super) checkpoint_rechunk_bytes: u64,
-    pub(super) drain_merged_chunks: u64,
     pub(super) drain_merged_bytes: u64,
 }
 

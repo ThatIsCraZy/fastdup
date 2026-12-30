@@ -980,7 +980,10 @@ mod tests {
             "history must store one measurement, not 900 repeated chart points"
         );
         assert_eq!(snapshot.series.len(), 900, "live chart remains intact");
-        assert!(store.query(0, 200, 10).unwrap()[0].series.is_empty());
+        assert_eq!(
+            store.query(0, 200, 10).unwrap()[0].series,
+            [] as [crate::telemetry::SeriesPoint; 0]
+        );
     }
 
     #[test]
@@ -1016,7 +1019,10 @@ mod tests {
             "cover the end, not just the first ten seconds"
         );
         assert!(samples.iter().all(|sample| sample.series.is_empty()));
-        assert!(store.query(0, 99, 0).unwrap().is_empty());
+        assert_eq!(
+            store.query(0, 99, 0).unwrap(),
+            [] as [crate::telemetry::TelemetrySnapshot; 0]
+        );
     }
 
     #[test]

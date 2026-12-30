@@ -186,7 +186,7 @@ impl HistoricalProofCache {
         snapshot: MemoryPressureSnapshot,
         automatic_pressure: bool,
     ) -> Self {
-        debug_assert!(config.shard_count.get().is_power_of_two());
+        debug_assert!(config.shard_count.is_power_of_two());
         let unified = if automatic_pressure {
             fastdup_store::ReadCacheNamespace::system(
                 fastdup_store::ReadCacheClass::HistoricalProof,
@@ -250,7 +250,14 @@ impl HistoricalProofCache {
             identity: entry.chunk_id().bytes(),
             ordinal: u64::from(entry.logical_length()),
         };
-        self.unified.remove(key);
+        // An unchanged proof already earned its demand credit. Reinserting it
+        // on every commit would reset that credit and leave stale clock keys.
+        if let Some(resident) = self.unified.peek::<ExactIndexEntry>(key) {
+            if *resident == entry {
+                return;
+            }
+            self.unified.remove(key);
+        }
         self.unified.insert(
             key,
             Arc::new(entry),
@@ -400,6 +407,9 @@ mod tests {
                 Some(hot)
             );
         }
+        let before = cache.status();
+        cache.admit(hot, HistoricalProofAdmission::ExactReuse);
+        assert_eq!(cache.status().admissions(), before.admissions());
         for ordinal in 2..=220_u64 {
             cache.admit(entry(ordinal), HistoricalProofAdmission::Published);
         }

@@ -1,5 +1,5 @@
 //! Manifest decoding adapter; all residency and eviction belong to the unified cache.
-use crate::manifest_tree::{DecodedManifestNode, ManifestTreeError, decode_manifest_node};
+use crate::manifest_tree::{DecodedManifestNode, ManifestTreeError, decode_manifest_image};
 use crate::{ReadCacheClass, ReadCacheKey, ReadCacheNamespace};
 use fastdup_format::MetadataObjectId;
 use std::sync::Arc;
@@ -32,14 +32,8 @@ impl ManifestNodeCache {
             return Ok(node);
         }
         let encoded = read()?;
-        if MetadataObjectId::from_encoded(&encoded)? != id {
-            return Err(ManifestTreeError::IdentityMismatch(id));
-        }
         let encoded_bytes = encoded.len() as u64;
-        let mut bytes = Some(encoded);
-        let node = Arc::new(decode_manifest_node(id, &mut |_| {
-            Ok(bytes.take().expect("ASSERT: node decoder reads one object"))
-        })?);
+        let node = Arc::new(decode_manifest_image(id, &encoded)?);
         self.cache.insert(
             key,
             Arc::clone(&node),
@@ -50,7 +44,7 @@ impl ManifestNodeCache {
     }
 
     #[cfg(test)]
-    fn limited(target: u64) -> Self {
+    pub(crate) fn limited(target: u64) -> Self {
         Self {
             cache: ReadCacheNamespace::isolated(ReadCacheClass::ManifestNode, target),
         }

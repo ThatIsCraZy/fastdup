@@ -1091,12 +1091,11 @@ fn plan_allocated_range<C: StorageIo>(
         .checkpoint_rechunk_bytes
         .checked_add(length)
         .expect("ASSERT: checkpoint rechunk bytes cannot overflow u64");
-    let reader = CommitRangeReader::new(inode, offset, length);
-    let mut chunks = SeqCdcStream::new(reader)?;
+    let mut chunks = SeqCdcStream::new(inode, offset, length)?;
     let mut expected_offset = 0_u64;
     loop {
         let cdc_started = PhaseStarted::now();
-        let chunk = read_next_rechunk_chunk(&mut chunks)?;
+        let chunk = chunks.next_chunk()?;
         cdc_started.finish_into(&mut writer.metrics.cdc);
         let Some(chunk) = chunk else {
             break;
@@ -1165,51 +1164,79 @@ fn plan_allocated_range<C: StorageIo>(
     Ok(())
 }
 
-pub(super) struct SeqCdcStream<R> {
-    reader: R,
+struct SeqCdcStream<'a> {
+    source: &'a dyn FrozenCommitRangeSource,
+    unread: Range<u64>,
     buffer: Vec<u8>,
     start: usize,
-    eof: bool,
     consumed_bytes: u64,
 }
 
-impl<R: Read> SeqCdcStream<R> {
-    pub(super) fn new(reader: R) -> Result<Self, DurableNamespaceError> {
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(2 * CDC_MAXIMUM_BYTES)
-            .map_err(|_| DurableNamespaceError::OutOfMemory)?;
+impl<'a> SeqCdcStream<'a> {
+    fn new(
+        source: &'a dyn FrozenCommitRangeSource,
+        offset: u64,
+        length: u64,
+    ) -> Result<Self, DurableNamespaceError> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| io::Error::other("commit range read offset overflow"))?;
         Ok(Self {
-            reader,
-            buffer,
+            source,
+            unread: offset..end,
+            buffer: Vec::new(),
             start: 0,
-            eof: false,
             consumed_bytes: 0,
         })
     }
 
-    pub(super) fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, DurableNamespaceError> {
-        if self.start >= CDC_MAXIMUM_BYTES {
-            self.buffer.copy_within(self.start.., 0);
-            self.buffer.truncate(self.buffer.len() - self.start);
+    fn refill(&mut self) -> Result<(), DurableNamespaceError> {
+        let available = self.buffer.len() - self.start;
+        if self.unread.is_empty() || available == CDC_MAXIMUM_BYTES {
+            return Ok(());
+        }
+        let requested = usize::try_from(self.unread.end - self.unread.start)
+            .unwrap_or(usize::MAX)
+            .min(CDC_MAXIMUM_BYTES - available);
+        let length =
+            u32::try_from(requested).expect("ASSERT: SeqCDC-v1 reads never exceed 256 KiB");
+        let _scan = ReadIntentScope::enter(ReadIntent::Scan);
+        let bytes = self
+            .source
+            .read_frozen_at(self.unread.start, length)
+            .map_err(|error| io::Error::other(format!("commit range read failed: {error:?}")))?;
+        if bytes.len() != requested {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "commit range did not return the requested length",
+            )
+            .into());
+        }
+
+        // Frozen reads already return initialized bytes. Keep their allocation
+        // until a cut leaves a suffix that must be joined to another read.
+        if available == 0 {
+            self.buffer = bytes;
             self.start = 0;
+        } else {
+            if self.start >= CDC_MAXIMUM_BYTES {
+                self.buffer.copy_within(self.start.., 0);
+                self.buffer.truncate(available);
+                self.start = 0;
+            }
+            if self.buffer.capacity() - self.buffer.len() < requested {
+                self.buffer
+                    .try_reserve_exact(2 * CDC_MAXIMUM_BYTES - self.buffer.len())
+                    .map_err(|_| DurableNamespaceError::OutOfMemory)?;
+            }
+            self.buffer.extend_from_slice(&bytes);
         }
-        while self.buffer.len() - self.start < CDC_MAXIMUM_BYTES && !self.eof {
-            let available = self.buffer.len() - self.start;
-            let requested = CDC_MAXIMUM_BYTES - available;
-            let old_length = self.buffer.len();
-            let new_length = old_length
-                .checked_add(requested)
-                .expect("ASSERT: bounded SeqCDC stream buffer cannot overflow");
-            assert!(
-                new_length <= self.buffer.capacity(),
-                "ASSERT: SeqCDC stream buffer exceeds its fixed reservation"
-            );
-            self.buffer.resize(new_length, 0);
-            let read = self.reader.read(&mut self.buffer[old_length..])?;
-            self.buffer.truncate(old_length + read);
-            self.eof = read == 0;
-        }
+        self.unread.start += u64::from(length);
+        Ok(())
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, DurableNamespaceError> {
+        self.refill()?;
         let remaining = &self.buffer[self.start..];
         if remaining.is_empty() {
             return Ok(None);
@@ -1223,12 +1250,19 @@ impl<R: Read> SeqCdcStream<R> {
             length != 0 && length <= remaining.len() && length <= CDC_MAXIMUM_BYTES,
             "ASSERT: SeqCDC selected an invalid stream Chunk length"
         );
-        let mut chunk = Vec::new();
-        chunk
-            .try_reserve_exact(length)
-            .map_err(|_| DurableNamespaceError::OutOfMemory)?;
-        chunk.extend_from_slice(&remaining[..length]);
-        self.start += length;
+        // A whole, tightly sized read can go straight to the writer. Never
+        // retain a two-window scratch allocation for a small final Chunk.
+        let chunk = if self.start == 0 && length == self.buffer.capacity() {
+            std::mem::take(&mut self.buffer)
+        } else {
+            let mut chunk = Vec::new();
+            chunk
+                .try_reserve_exact(length)
+                .map_err(|_| DurableNamespaceError::OutOfMemory)?;
+            chunk.extend_from_slice(&remaining[..length]);
+            self.start += length;
+            chunk
+        };
         self.consumed_bytes = self
             .consumed_bytes
             .checked_add(u64::try_from(length).expect("ASSERT: bounded Chunk length fits u64"))
@@ -1236,7 +1270,7 @@ impl<R: Read> SeqCdcStream<R> {
         Ok(Some(chunk))
     }
 
-    pub(super) const fn consumed_bytes(&self) -> u64 {
+    const fn consumed_bytes(&self) -> u64 {
         self.consumed_bytes
     }
 }
@@ -1248,71 +1282,6 @@ trait FrozenCommitRangeSource {
 impl FrozenCommitRangeSource for CommitInode {
     fn read_frozen_at(&self, offset: u64, length: u32) -> Result<Vec<u8>, PosixError> {
         self.read_at(offset, length)
-    }
-}
-
-fn read_next_rechunk_chunk<R: Read>(
-    stream: &mut SeqCdcStream<R>,
-) -> Result<Option<Vec<u8>>, DurableNamespaceError> {
-    let _scan = ReadIntentScope::enter(ReadIntent::Scan);
-    stream.next_chunk()
-}
-
-struct CommitRangeReader<'a> {
-    source: &'a dyn FrozenCommitRangeSource,
-    start: u64,
-    consumed: u64,
-    length: u64,
-}
-
-impl<'a> CommitRangeReader<'a> {
-    fn new(source: &'a dyn FrozenCommitRangeSource, start: u64, length: u64) -> Self {
-        Self {
-            source,
-            start,
-            consumed: 0,
-            length,
-        }
-    }
-}
-
-impl Read for CommitRangeReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.consumed == self.length || output.is_empty() {
-            return Ok(0);
-        }
-        let remaining = self
-            .length
-            .checked_sub(self.consumed)
-            .expect("ASSERT: a range reader cursor cannot exceed its length");
-        let requested = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(output.len())
-            .min(CDC_MAXIMUM_BYTES);
-        let requested_u32 =
-            u32::try_from(requested).expect("ASSERT: SeqCDC-v1 reads never exceed 256 KiB");
-        let read_offset = self
-            .start
-            .checked_add(self.consumed)
-            .ok_or_else(|| io::Error::other("commit range read offset overflow"))?;
-        let bytes = self
-            .source
-            .read_frozen_at(read_offset, requested_u32)
-            .map_err(|error| io::Error::other(format!("commit range read failed: {error:?}")))?;
-        if bytes.len() != requested {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "commit range returned fewer bytes than requested",
-            ));
-        }
-        output[..requested].copy_from_slice(&bytes);
-        self.consumed = self
-            .consumed
-            .checked_add(
-                u64::try_from(requested).expect("ASSERT: a bounded range read length fits u64"),
-            )
-            .expect("ASSERT: a bounded range reader cursor cannot overflow");
-        Ok(requested)
     }
 }
 
@@ -1569,11 +1538,6 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
             .logical_chunk_bytes
             .checked_add(length)
             .expect("ASSERT: checkpoint logical Chunk bytes cannot overflow");
-        self.metrics.drain_merged_chunks = self
-            .metrics
-            .drain_merged_chunks
-            .checked_add(1)
-            .expect("ASSERT: checkpoint Drain Residue count cannot overflow");
         self.metrics.drain_merged_bytes = self
             .metrics
             .drain_merged_bytes
@@ -1678,12 +1642,14 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
             exact_started.finish_into(&mut self.metrics.exact_lookup);
             return Ok(());
         }
-        if self
-            .online_dependency_proofs
-            .reuse_location(self.index, self.containers, chunk_id, length, true)
-            .is_some()
-        {
-            if self.advanced {
+        if let Some(entry) = self.online_dependency_proofs.reuse_location(
+            self.index,
+            self.containers,
+            chunk_id,
+            length,
+            true,
+        ) {
+            if self.advanced && entry.location().dependency_id() == [0; 32] {
                 self.index
                     .read_cache()
                     .admit_writer_chunk(chunk_id, &[&bytes]);
@@ -1795,6 +1761,7 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
         let mut independent = Vec::new();
         let mut dependents = Vec::new();
         let mut similarities = Vec::new();
+        let mut bases = Vec::new();
         let mut region_bytes = 0_usize;
         for (chunk, &chunk_id) in self.chunks.iter().zip(&self.chunk_ids) {
             if advanced {
@@ -1803,6 +1770,7 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
                     .expect("ASSERT: ordered reduction plan covers each commit Chunk");
                 if let Some(entry) = hint {
                     similarities.push(entry);
+                    bases.push((chunk_id, chunk.as_slice()));
                 }
                 match plan {
                     PersistentChunkPlan::NoCandidates => (),
@@ -1868,7 +1836,6 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
         let (verified, publish_metrics) = self
             .containers
             .publish_prepared_adaptive_profiled_with_placement(prepared, self.placement)?;
-        self.record_container_metrics(publish_metrics);
         let mut published_entries = Vec::new();
         published_entries
             .try_reserve(verified.locations().len())
@@ -1883,13 +1850,13 @@ impl<'a, C: StorageIo> AdaptiveCommitWriter<'a, C> {
         }
         self.index
             .publish_reduction_batch(published_entries, similarities, publication_guard);
-        if self.advanced {
-            for (&chunk_id, bytes) in self.chunk_ids.iter().zip(&self.chunks) {
-                self.index
-                    .read_cache()
-                    .admit_writer_chunk(chunk_id, &[bytes]);
-            }
+        // Only independent chunks with a Similarity hint can become Bases.
+        for (chunk_id, bytes) in bases {
+            self.index
+                .read_cache()
+                .admit_writer_chunk(chunk_id, &[bytes]);
         }
+        self.record_container_metrics(publish_metrics);
         self.chunks.clear();
         self.chunk_ids.clear();
         self.payload_bytes = 0;
@@ -1987,6 +1954,17 @@ mod rechunk_intent_tests {
     struct RecordingSource {
         data: Vec<u8>,
         intent: Mutex<Option<ReadIntent>>,
+        reads: Mutex<Vec<(u64, u32)>>,
+    }
+
+    impl RecordingSource {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                intent: Mutex::new(None),
+                reads: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl FrozenCommitRangeSource for RecordingSource {
@@ -1996,26 +1974,25 @@ mod rechunk_intent_tests {
                 .lock()
                 .expect("ASSERT: recording source intent lock poisoned") =
                 Some(ReadIntentScope::current());
+            self.reads.lock().unwrap().push((offset, length));
             let start = usize::try_from(offset).expect("ASSERT: test source offset fits usize");
             let length = usize::try_from(length).expect("ASSERT: test source length fits usize");
-            Ok(self.data[start..start + length].to_vec())
+            Ok(self.data[start..(start + length).min(self.data.len())].to_vec())
         }
     }
 
     #[test]
     fn checkpoint_rechunk_reads_enter_scan_intent() {
-        let source = RecordingSource {
-            data: vec![0xA5; CDC_MAXIMUM_BYTES + 1],
-            intent: Mutex::new(None),
-        };
-        let reader = CommitRangeReader::new(&source, 0, (CDC_MAXIMUM_BYTES + 1) as u64);
-        let mut stream = SeqCdcStream::new(reader).expect("construct SeqCDC test stream");
+        let source = RecordingSource::new(vec![0xA5; CDC_MAXIMUM_BYTES + 1]);
+        let mut stream = SeqCdcStream::new(&source, 0, (CDC_MAXIMUM_BYTES + 1) as u64)
+            .expect("construct SeqCDC test stream");
 
-        let chunk = read_next_rechunk_chunk(&mut stream)
+        let chunk = stream
+            .next_chunk()
             .expect("read first SeqCDC Chunk")
             .expect("nonempty test range must yield a Chunk");
 
-        assert!(!chunk.is_empty());
+        assert_ne!(chunk, [] as [u8; 0]);
         assert_eq!(
             *source
                 .intent
@@ -2024,5 +2001,70 @@ mod rechunk_intent_tests {
             Some(ReadIntent::Scan)
         );
         assert_eq!(ReadIntentScope::current(), ReadIntent::Demand);
+    }
+
+    #[test]
+    fn streaming_seqcdc_matches_contiguous_v1_boundaries() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut source = vec![0_u8; 4 * 1_024 * 1_024 + 73_019];
+        for byte in &mut source {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state.to_le_bytes()[0];
+        }
+
+        let source = RecordingSource::new(source);
+        let mut stream = SeqCdcStream::new(&source, 0, source.data.len() as u64)
+            .expect("allocate SeqCDC stream fixture");
+        let mut offset = 0_usize;
+        while let Some(observed) = stream.next_chunk().expect("scan SeqCDC stream fixture") {
+            let expected_length = seqcdc_cut(&source.data[offset..], SEQCDC_CONFIG_V1);
+            assert_eq!(observed, source.data[offset..offset + expected_length]);
+            offset += expected_length;
+        }
+        assert_eq!(offset, source.data.len());
+        assert_eq!(stream.consumed_bytes(), source.data.len() as u64);
+
+        let mut next = 0;
+        for &(offset, length) in source.reads.lock().unwrap().iter() {
+            assert_eq!(offset, next, "read each frozen byte exactly once");
+            assert!((1..=CDC_MAXIMUM_BYTES).contains(&usize::try_from(length).unwrap()));
+            next += u64::from(length);
+        }
+        assert_eq!(next, stream.consumed_bytes());
+    }
+
+    #[test]
+    fn short_frozen_range_reads_only_its_bytes_and_releases_the_window() {
+        let source = RecordingSource::new(b"before payload after".to_vec());
+        let mut stream = SeqCdcStream::new(&source, 7, 7).unwrap();
+        assert_eq!(stream.next_chunk().unwrap().unwrap(), b"payload");
+        assert_eq!(stream.buffer.capacity(), 0);
+        assert!(stream.next_chunk().unwrap().is_none());
+        let mut empty = SeqCdcStream::new(&source, 7, 0).unwrap();
+        assert!(empty.next_chunk().unwrap().is_none());
+        assert_eq!(*source.reads.lock().unwrap(), [(7, 7)]);
+    }
+
+    #[test]
+    fn premature_eof_in_a_frozen_range_is_an_error() {
+        for data in [b"".as_slice(), b"abc"] {
+            let source = RecordingSource::new(data.to_vec());
+            let mut stream = SeqCdcStream::new(&source, 0, 4).unwrap();
+            assert!(matches!(
+                stream.next_chunk(),
+                Err(DurableNamespaceError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert_eq!(stream.consumed_bytes(), 0);
+            assert_eq!(ReadIntentScope::current(), ReadIntent::Demand);
+        }
+    }
+
+    #[test]
+    fn overflowing_range_is_rejected_before_io() {
+        let source = RecordingSource::new(Vec::new());
+        assert!(SeqCdcStream::new(&source, u64::MAX, 1).is_err());
+        assert!(source.reads.lock().unwrap().is_empty());
     }
 }

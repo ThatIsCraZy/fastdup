@@ -116,29 +116,34 @@ impl<I: StorageIo> ContainerRepository<I> {
         let bytes = self.storage.read(&crate::published_name(id))?;
         // Structural metadata only supplies lookup keys. Full payload proof is
         // still produced below from these same freshly read immutable bytes.
-        let structure = structure_from_image(&bytes);
+        let structure = fastdup_format::StructuredContainerImage::inspect(&bytes);
         // A speculative structural error must not outrank the full verifier's
         // original error. Reuse the result only after payload verification.
-        let hints = structure
+        let mut hints = structure
             .as_ref()
             .ok()
-            .map(|structure| ScrubBaseHints::new(structure, index));
+            .map(|image| ScrubBaseHints::new(image.structure(), index));
+        let names = hints
+            .as_ref()
+            .map_or_else(BTreeMap::new, ScrubBaseHints::repeated_containers);
+        let mut files = ScrubBaseFiles::default();
         let mut fallback = crate::ContainerBaseResolver::new(self);
         let mut resolver_error = None;
         let mut resolve = |dependency: fastdup_format::DependentDependency| {
-            if let Some(lookup) = hints
-                .as_ref()
-                .and_then(|hints| hints.get(dependency.chunk_id(), dependency.logical_length()))
+            let key = (dependency.chunk_id(), dependency.logical_length());
+            if let Some(hints) = &mut hints
+                && let Some(slot) = hints.slot(key)
             {
-                if let Some(read) = self.find_verified_independent_base_from_lookup(
-                    lookup,
-                    dependency.chunk_id(),
-                    dependency.logical_length(),
-                    None,
-                    crate::ReadIntent::Independent,
-                    &mut || true,
-                ) {
-                    let (mut requested, _) = read.into_parts();
+                if let Some(base) = hints.take_verified(slot) {
+                    return Ok(base);
+                }
+                let mut candidates = hints.candidates[slot].into_iter().flatten();
+                if let Some(read) = candidates.find_map(|entry| {
+                    self.read_verified_candidate_via(entry, || files.read(self, &names, entry))
+                        .ok()
+                }) {
+                    let (mut requested, groups) = read.into_parts();
+                    hints.remember_needed(groups);
                     if let Some(base) = requested.pop() {
                         return Ok(base.into_payload());
                     }
@@ -157,18 +162,25 @@ impl<I: StorageIo> ContainerRepository<I> {
                 fastdup_format::FormatError::DependentBaseRequired
             })
         };
-        let verified = fastdup_format::SealedContainer::verify_publication_with_dependent_resolver(
-            &bytes,
-            &mut resolve,
-        );
+        let verified = match structure {
+            Ok(image) => image.verify_payloads(&mut resolve),
+            // Preserve the full verifier's error priority on damaged images.
+            Err(structural_error) => {
+                fastdup_format::SealedContainer::verify_publication_with_dependent_resolver(
+                    &bytes,
+                    &mut resolve,
+                )
+                .and(Err(structural_error))
+            }
+        };
         if let Some(error) = resolver_error {
             return Err(error);
         }
-        let verified = verified?;
+        let (structure, verified) = verified?;
         if verified.header().container_id() != id {
             return Err(StoreError::PublishVerificationMismatch);
         }
-        Ok((structure?, verified))
+        Ok((structure, verified))
     }
 
     /// Validates all metadata of one immutable Container, without payload reads.
@@ -327,72 +339,171 @@ impl<I: StorageIo> ContainerRepository<I> {
     }
 }
 
-// At most 256 keys * 64 candidate transitions per worker. Larger Containers
-// retain the ordinary per-key path for overflow; no whole-pool hint map or Base
-// payload is retained. Hints live for exactly one complete Container scrub.
+// A single Container may depend repeatedly on the same Base or on several
+// siblings from one compressed Record. Keep only the bytes still needed in
+// this verification, never the potentially much larger backing allocation.
+// An overflow uses the same independent lookup or verified scan as before.
 const SCRUB_BASE_HINT_KEYS: usize = 256;
+const SCRUB_BASE_BYTES: usize = 2 * 1024 * 1024;
+const SCRUB_BASE_FILES: usize = 8;
+
+/// One full Container verification may need many different records from the
+/// same immutable Base Container. Keep its file and freshly checked envelope
+/// together. No handle or earlier verification survives this operation.
+#[derive(Default)]
+struct ScrubBaseFiles<'a>(
+    BTreeMap<
+        [u8; 16],
+        (
+            crate::IndependentObject<'a>,
+            fastdup_format::SealedContainerDescriptor,
+        ),
+    >,
+);
+
+impl<'a> ScrubBaseFiles<'a> {
+    fn read<I: StorageIo>(
+        &mut self,
+        repository: &'a ContainerRepository<I>,
+        names: &'a BTreeMap<[u8; 16], String>,
+        candidate: fastdup_format::ExactIndexEntry,
+    ) -> Result<(fastdup_format::SealedContainerDescriptor, Vec<u8>), StoreError> {
+        let id = candidate.location().container_id();
+        let Some(name) = names.get(&id.bytes()) else {
+            return repository
+                .read_candidate_record_with_intent(candidate, crate::ReadIntent::Independent);
+        };
+        let (file, descriptor) = match self.0.entry(id.bytes()) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let file = repository.storage.open_independent(name)?;
+                let descriptor = ContainerRepository::<I>::fresh_descriptor(id, &file)?;
+                slot.insert((file, descriptor))
+            }
+        };
+        ContainerRepository::<I>::read_fresh_record(candidate, *descriptor, file)
+    }
+}
+
+#[derive(Default)]
+struct ScrubBase {
+    remaining: usize,
+    verified: Option<Box<[u8]>>,
+}
+
+type BaseCandidates = [Option<fastdup_format::ExactIndexEntry>; 2];
 
 struct ScrubBaseHints {
     keys: Vec<(ChunkId, u32)>,
-    lookups: Vec<crate::ExactIndexLookup>,
+    candidates: Vec<BaseCandidates>,
+    bases: Vec<ScrubBase>,
+    retained: usize,
 }
 
 impl ScrubBaseHints {
+    fn repeated_containers(&self) -> BTreeMap<[u8; 16], String> {
+        let mut ids: Vec<_> = self
+            .candidates
+            .iter()
+            .filter_map(|pair| pair[0].map(|entry| entry.location().container_id()))
+            .collect();
+        ids.sort_unstable_by_key(|id| id.bytes());
+        let mut repeated: Vec<_> = ids
+            .chunk_by(|a, b| a == b)
+            .filter(|group| group.len() > 1)
+            .map(|group| (group[0], group.len()))
+            .collect();
+        repeated.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id.bytes()));
+        repeated
+            .into_iter()
+            .take(SCRUB_BASE_FILES)
+            .map(|(id, _)| (id.bytes(), crate::published_name(id)))
+            .collect()
+    }
+
     fn new<X: StorageIo>(
         structure: &ContainerStructure,
         index: Option<&crate::ActivatedExactIndex<X>>,
     ) -> Self {
-        let mut keys = BTreeSet::new();
+        let mut counts = BTreeMap::<_, ScrubBase>::new();
         if index.is_some() {
             for key in structure
                 .chunks()
                 .iter()
                 .filter_map(|chunk| chunk.dependency)
             {
-                keys.insert(key);
-                if keys.len() == SCRUB_BASE_HINT_KEYS {
-                    break;
+                if counts.len() < SCRUB_BASE_HINT_KEYS {
+                    counts.entry(key).or_default().remaining += 1;
+                } else if let Some(base) = counts.get_mut(&key) {
+                    base.remaining += 1;
                 }
             }
         }
-        let keys: Vec<_> = keys.into_iter().collect();
-        // Index damage remains advisory: preserve the existing per-key/verified
-        // scan fallback rather than turning an optimization failure into proof.
-        let lookups = index
+        let (keys, bases): (Vec<_>, Vec<_>) = counts.into_iter().unzip();
+        // Index damage remains advisory. Even a matching hint is never proof.
+        let candidates = index
             .filter(|_| !keys.is_empty())
             .and_then(|index| index.lookup_transitions_batch(&keys).ok())
-            .unwrap_or_default();
-        Self { keys, lookups }
+            .unwrap_or_default()
+            .into_iter()
+            .zip(&keys)
+            .map(|(lookup, &(chunk, length))| lookup.independent_bases(chunk, length))
+            .collect();
+        Self {
+            keys,
+            candidates,
+            bases,
+            retained: 0,
+        }
     }
 
-    fn get(&self, id: ChunkId, length: u32) -> Option<&crate::ExactIndexLookup> {
+    fn slot(&self, key: (ChunkId, u32)) -> Option<usize> {
         self.keys
-            .binary_search(&(id, length))
+            .binary_search(&key)
             .ok()
-            .and_then(|position| self.lookups.get(position))
+            .filter(|&i| i < self.candidates.len())
     }
-}
 
-fn structure_from_image(bytes: &[u8]) -> Result<ContainerStructure, StoreError> {
-    if !(HEADER_BYTES as u64 + FOOTER_BYTES..=MAX_CONTAINER_BYTES).contains(&(bytes.len() as u64)) {
-        return Err(fastdup_format::FormatError::InvalidContainerLength(bytes.len()).into());
+    fn take_verified(&mut self, slot: usize) -> Option<Vec<u8>> {
+        let base = &mut self.bases[slot];
+        // Structural counts are a hint, not a condition for correctness.
+        base.remaining = base.remaining.saturating_sub(1);
+        if base.remaining == 0 {
+            let bytes = base.verified.take()?;
+            self.retained -= bytes.len();
+            Some(bytes.into_vec())
+        } else {
+            Some(base.verified.as_deref()?.to_vec())
+        }
     }
-    let footer_bytes = usize::try_from(FOOTER_BYTES)
-        .map_err(|_| fastdup_format::FormatError::ArithmeticOverflow)?;
-    ContainerStructure::read(
-        &bytes[..HEADER_BYTES],
-        &bytes[bytes.len() - footer_bytes..],
-        bytes.len() as u64,
-        |offset, length| {
-            let start = usize::try_from(offset)
-                .map_err(|_| fastdup_format::FormatError::ArithmeticOverflow)?;
-            let end = start
-                .checked_add(length)
-                .ok_or(fastdup_format::FormatError::ArithmeticOverflow)?;
-            bytes
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| fastdup_format::FormatError::InvalidContainerLayout.into())
-        },
-    )
+
+    fn remember_needed(&mut self, groups: Vec<Vec<fastdup_format::VerifiedChunkPayload>>) {
+        for payload in groups.into_iter().flatten() {
+            let Ok(length) = u32::try_from(payload.len()) else {
+                continue;
+            };
+            let Some(slot) = self.slot((payload.chunk_id(), length)) else {
+                continue;
+            };
+            let base = &mut self.bases[slot];
+            if base.remaining == 0
+                || base.verified.is_some()
+                || payload.len() > SCRUB_BASE_BYTES - self.retained
+            {
+                continue;
+            }
+            // Only reuse a sibling at a still-active physical location. The
+            // latest transition for that location wins, including tombstones.
+            let Some(proof) = payload
+                .verified_location()
+                .and_then(|location| fastdup_format::ExactIndexEntry::from_verified(location).ok())
+            else {
+                continue;
+            };
+            if self.candidates[slot].contains(&Some(proof)) {
+                self.retained += payload.len();
+                base.verified = Some(payload.as_slice().into());
+            }
+        }
+    }
 }

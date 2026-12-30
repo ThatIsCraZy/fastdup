@@ -353,11 +353,6 @@ impl CommitToken {
             None => None,
         }
     }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -608,12 +603,6 @@ pub enum Operation<'a> {
         offset: u64,
         length: u32,
     },
-    ReadShared {
-        inode: InodeId,
-        handle: HandleId,
-        offset: u64,
-        length: u32,
-    },
     ReadSegments {
         inode: InodeId,
         handle: HandleId,
@@ -806,7 +795,6 @@ pub enum Reply {
     },
     Opened(HandleId),
     Data(Vec<u8>),
-    SharedData(Bytes),
     SegmentedData(Vec<Bytes>),
     LinkTarget(Vec<u8>),
     Xattr(Vec<u8>),
@@ -2630,7 +2618,7 @@ impl DirtyPayloadTracker {
         match after.cmp(&before) {
             std::cmp::Ordering::Greater => {
                 let added = after - before;
-                let update = self.checkpointable_active_bytes.fetch_update(
+                let update = self.checkpointable_active_bytes.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |current| current.checked_add(added),
@@ -2647,7 +2635,7 @@ impl DirtyPayloadTracker {
             }
             std::cmp::Ordering::Less => {
                 let removed = before - after;
-                let update = self.checkpointable_active_bytes.fetch_update(
+                let update = self.checkpointable_active_bytes.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |current| current.checked_sub(removed),
@@ -4354,19 +4342,17 @@ impl Namespace {
                 handle,
                 offset,
                 length,
-            } => self.read(inode, handle, offset, length, 0),
-            Operation::ReadShared {
-                inode,
-                handle,
-                offset,
-                length,
-            } => self.read(inode, handle, offset, length, 1),
+            } => self.read(inode, handle, offset, length, |plan| {
+                plan.execute().map(Reply::Data)
+            }),
             Operation::ReadSegments {
                 inode,
                 handle,
                 offset,
                 length,
-            } => self.read(inode, handle, offset, length, 2),
+            } => self.read(inode, handle, offset, length, |plan| {
+                plan.execute_segments().map(Reply::SegmentedData)
+            }),
             Operation::Write {
                 inode,
                 handle,
@@ -5258,7 +5244,7 @@ impl Namespace {
         handle: HandleId,
         offset: u64,
         length: u32,
-        representation: u8,
+        execute: impl FnOnce(versioned_file::ReadPlan) -> Result<Reply, PosixError>,
     ) -> Result<Reply, PosixError> {
         let (object, open) = self.resolve_open_file(inode, handle)?;
         if open.options.access == AccessMode::WriteOnly {
@@ -5272,11 +5258,7 @@ impl Namespace {
         );
         let plan = state.data.plan_read(offset, length)?;
         drop(state);
-        let reply = match representation {
-            0 => Reply::Data(plan.execute()?),
-            1 => Reply::SharedData(plan.execute_shared()?),
-            _ => Reply::SegmentedData(plan.execute_segments()?),
-        };
+        let reply = execute(plan)?;
         self.update_relatime(inode, &object);
         Ok(reply)
     }
@@ -6001,7 +5983,7 @@ impl Namespace {
 
     fn announce_lock_change(&self) {
         self.lock_change_sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(1)
             })
             .expect("ASSERT: record lock change sequence must not overflow");
@@ -6863,7 +6845,7 @@ fn adjust_policy_name_matches(catalog: &Catalog, target: InodeId, name_matches: 
         assert!(
             object
                 .policy_name_matches
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| count
                     .checked_sub(1))
                 .is_ok(),
             "ASSERT: policy name match counts must remain balanced"

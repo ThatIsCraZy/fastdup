@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Mutex, OnceLock};
 
 use fastdup_posix::{CommitCapacityAdmission, CommitCapacityClaim, CommitToken, PosixError};
+use tokio::sync::Notify;
 
 /// Capacity permanently withheld for one bounded Metadata commit and cleanup.
 pub const COMMIT_METADATA_FLOOR_BYTES_V1: u64 = 64 * 1_024 * 1_024;
@@ -30,21 +32,6 @@ impl CommitCapacitySnapshot {
     pub const fn with_small_file_available_bytes(mut self, available_bytes: u64) -> Self {
         self.small_file_available_bytes = available_bytes;
         self
-    }
-
-    #[must_use]
-    pub const fn metadata_available_bytes(self) -> u64 {
-        self.metadata_available_bytes
-    }
-
-    #[must_use]
-    pub const fn data_available_bytes(self) -> u64 {
-        self.data_available_bytes
-    }
-
-    #[must_use]
-    pub const fn small_file_available_bytes(self) -> u64 {
-        self.small_file_available_bytes
     }
 }
 
@@ -90,6 +77,8 @@ pub struct CommitCapacityGovernor {
     active_data: AtomicU64,
     active_small_file: AtomicU64,
     observation_epoch: AtomicU64,
+    refresh: OnceLock<SyncSender<()>>,
+    metadata_pressure: Notify,
     frozen: Mutex<BTreeMap<CommitToken, FrozenClaim>>,
     uncheckpointed_physical: Mutex<UncheckpointedPhysicalClaim>,
 }
@@ -117,9 +106,71 @@ impl CommitCapacityGovernor {
             active_data: AtomicU64::new(0),
             active_small_file: AtomicU64::new(0),
             observation_epoch: AtomicU64::new(0),
+            refresh: OnceLock::new(),
+            metadata_pressure: Notify::new(),
             frozen: Mutex::new(BTreeMap::new()),
             uncheckpointed_physical: Mutex::new(UncheckpointedPhysicalClaim::default()),
         })
+    }
+
+    pub(crate) fn subscribe_refresh(&self) -> Receiver<()> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.refresh
+            .set(sender)
+            .expect("ASSERT: exactly one physical capacity sampler");
+        receiver
+    }
+
+    // A write-through extent can leave dirty RAM while still needing a
+    // Manifest path. Count the frozen generation as well as current writes,
+    // leaving a quarter of the budget for in-flight requests. With no active
+    // claim a new cut cannot help. Completed claims await the sampler.
+    fn pressured_metadata_bytes(&self) -> Option<u64> {
+        let limit = self.metadata_limit.load(Ordering::Acquire);
+        let reserved = self.metadata_reserved.load(Ordering::Acquire);
+        let usable = limit.saturating_sub(COMMIT_METADATA_FLOOR_BYTES_V1);
+        (usable > 0
+            && reserved >= limit - usable / 4
+            && self.active_metadata.load(Ordering::Acquire) > 0)
+            .then_some(reserved)
+    }
+
+    /// Waits for the durability scheduler to need a cut for Metadata
+    /// capacity. The single scheduler can switch between its idle and
+    /// running-checkpoint waits without depending on a particular wake.
+    pub async fn wait_for_metadata_pressure(&self) -> u64 {
+        loop {
+            if let Some(reserved) = self.pressured_metadata_bytes() {
+                return reserved;
+            }
+            self.metadata_pressure.notified().await;
+        }
+    }
+
+    // At high ingest rates several completed generations can fill the
+    // pessimistic reservation budget between periodic statfs samples. Wake
+    // the existing sampler once a tier is a quarter claimed. A wake is never
+    // a release: only a successful observation *started after* completion
+    // may retire claims. No sampling or waiting on individual FUSE writes.
+    fn refresh_under_pressure(&self) {
+        let Some(refresh) = self.refresh.get() else {
+            return;
+        };
+        let pressured = |reserved: &AtomicU64, limit: &AtomicU64, floor| {
+            let used = reserved.load(Ordering::Relaxed).saturating_sub(floor);
+            let available = limit.load(Ordering::Relaxed).saturating_sub(floor);
+            used > 0 && used >= available.div_ceil(4)
+        };
+        if pressured(
+            &self.metadata_reserved,
+            &self.metadata_limit,
+            COMMIT_METADATA_FLOOR_BYTES_V1,
+        ) || pressured(&self.data_reserved, &self.data_limit, 0)
+            || pressured(&self.small_file_reserved, &self.small_file_limit, 0)
+        {
+            // A full channel already has a pending refresh.
+            let _ = refresh.try_send(());
+        }
     }
 
     /// Starts one physical observation before its filesystem calls execute.
@@ -202,6 +253,9 @@ impl CommitCapacityGovernor {
         subtract_reserved(&self.data_reserved, released_uncheckpointed.0);
         subtract_reserved(&self.small_file_reserved, released_uncheckpointed.1);
         subtract_reserved(&self.metadata_reserved, released_uncheckpointed.1);
+        if self.pressured_metadata_bytes().is_some() {
+            self.metadata_pressure.notify_one();
+        }
     }
 
     /// Closes new capacity admission after an observation failure while
@@ -285,6 +339,9 @@ impl CommitCapacityAdmission for CommitCapacityGovernor {
             .fetch_add(claim.data_bytes(), Ordering::AcqRel);
         self.active_small_file
             .fetch_add(claim.small_file_bytes(), Ordering::AcqRel);
+        if claim.metadata_bytes() != 0 && self.pressured_metadata_bytes().is_some() {
+            self.metadata_pressure.notify_one();
+        }
     }
 
     fn release_active_metadata(&self, bytes: u64) {
@@ -323,6 +380,8 @@ impl CommitCapacityAdmission for CommitCapacityGovernor {
             "ASSERT: Commit capacity completes once"
         );
         claim.completed_after_observation = Some(self.observation_epoch.load(Ordering::Acquire));
+        drop(frozen);
+        self.refresh_under_pressure();
     }
 
     fn finish_uncheckpointed_active(&self) {
@@ -355,6 +414,8 @@ impl CommitCapacityAdmission for CommitCapacityGovernor {
                 .completed_after_observation
                 .map_or(completed_epoch, |previous| previous.max(completed_epoch)),
         );
+        drop(uncheckpointed);
+        self.refresh_under_pressure();
     }
 }
 
@@ -440,5 +501,156 @@ impl CommitCapacityStatus {
     #[must_use]
     pub const fn frozen_generations(self) -> usize {
         self.frozen_generations
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::mpsc::TryRecvError;
+
+    use fastdup_posix::{Namespace, NamespaceConfig, Operation, ROOT_INODE, RequestContext};
+
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[tokio::test]
+    async fn a_frozen_manifest_and_new_overwrites_trigger_a_cut_before_exhaustion() {
+        let floor = COMMIT_METADATA_FLOOR_BYTES_V1;
+        let snapshot = CommitCapacitySnapshot::new(floor + 16 * MIB, 32 * MIB);
+        let governor = Arc::new(CommitCapacityGovernor::new(snapshot).unwrap());
+        let namespace = Namespace::new_volatile(NamespaceConfig::default());
+        namespace.install_commit_capacity_admission(governor.clone());
+        let caller = RequestContext {
+            uid: 1000,
+            gid: 1000,
+            pid: 7,
+        };
+        for name in [b"one", b"two", b"old", b"new"] {
+            namespace
+                .dispatch(
+                    caller,
+                    Operation::Mkdir {
+                        parent: ROOT_INODE,
+                        name,
+                        mode: 0o700,
+                    },
+                )
+                .unwrap();
+        }
+        let frozen = namespace.begin_commit().unwrap().unwrap();
+        assert_eq!(governor.status().active_metadata_bytes(), 0);
+        let overwrite = CommitCapacityClaim::new(2 * MIB, MIB);
+        governor.try_reserve(overwrite).unwrap();
+        governor.accept(overwrite);
+        assert_eq!(governor.pressured_metadata_bytes(), None);
+        let wait = governor.wait_for_metadata_pressure();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("ten of sixteen MiB is below pressure"),
+            () = std::future::ready(()) => {}
+        }
+        governor.try_reserve(overwrite).unwrap();
+        governor.accept(overwrite);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+                .await
+                .unwrap(),
+            floor + 12 * MIB
+        );
+        // A scheduler arriving after the crossing must observe the same
+        // condition, even if the notification itself was already consumed.
+        assert_eq!(
+            governor.wait_for_metadata_pressure().await,
+            floor + 12 * MIB
+        );
+        governor.try_reserve(overwrite).unwrap();
+        governor.cancel(overwrite);
+        namespace.complete_commit(&frozen, Vec::new()).unwrap();
+        governor.finish_observation(governor.begin_observation(), snapshot);
+        assert_eq!(governor.pressured_metadata_bytes(), None);
+        assert_eq!(governor.status().reserved_metadata_bytes(), floor + 4 * MIB);
+        governor.finish_uncheckpointed_active();
+    }
+
+    #[test]
+    fn completed_generations_request_one_fresh_observation_without_releasing_early() {
+        let limit = COMMIT_METADATA_FLOOR_BYTES_V1 + 8 * MIB;
+        let capacity = CommitCapacitySnapshot::new(limit, 16 * MIB);
+        let governor = Arc::new(CommitCapacityGovernor::new(capacity).unwrap());
+        let refresh = governor.subscribe_refresh();
+        let namespace = Namespace::new_volatile(NamespaceConfig::default());
+        namespace.install_commit_capacity_admission(governor.clone());
+        let stale = governor.begin_observation();
+        for name in [b"one", b"two", b"old", b"new"] {
+            namespace
+                .dispatch(
+                    RequestContext {
+                        uid: 1000,
+                        gid: 1000,
+                        pid: 7,
+                    },
+                    Operation::Mkdir {
+                        parent: ROOT_INODE,
+                        name,
+                        mode: 0o700,
+                    },
+                )
+                .unwrap();
+            let cut = namespace.begin_commit().unwrap().unwrap();
+            if name == b"one" {
+                assert_eq!(refresh.try_recv(), Err(TryRecvError::Empty));
+            }
+            namespace.complete_commit(&cut, Vec::new()).unwrap();
+        }
+        // One wake covers all four generations. An observation already in
+        // progress when they completed still cannot reclaim their capacity.
+        assert_eq!(refresh.try_recv(), Ok(()));
+        assert_eq!(refresh.try_recv(), Err(TryRecvError::Empty));
+        governor.finish_observation(stale, capacity);
+        assert_eq!(governor.status().reserved_metadata_bytes(), limit);
+        let next = CommitCapacityClaim::new(2 * MIB, MIB);
+        assert_eq!(governor.try_reserve(next), Err(PosixError::NoSpace));
+        governor.observation_failed(governor.begin_observation());
+        assert_eq!(governor.status().frozen_generations(), 4);
+        assert_eq!(governor.try_reserve(next), Err(PosixError::NoSpace));
+        governor.finish_observation(governor.begin_observation(), capacity);
+        assert_eq!(
+            governor.status().reserved_metadata_bytes(),
+            COMMIT_METADATA_FLOOR_BYTES_V1
+        );
+        governor.try_reserve(next).unwrap();
+        governor.cancel(next);
+    }
+
+    #[test]
+    fn small_claims_wait_for_periodic_refresh_but_each_physical_tier_can_wake_it() {
+        let capacity =
+            CommitCapacitySnapshot::new(COMMIT_METADATA_FLOOR_BYTES_V1 + 64 * MIB, 16 * MIB)
+                .with_small_file_available_bytes(8 * MIB);
+        let governor = CommitCapacityGovernor::new(capacity).unwrap();
+        let refresh = governor.subscribe_refresh();
+        for (claim, wake) in [
+            (CommitCapacityClaim::new(0, MIB), false),
+            (CommitCapacityClaim::new(0, 4 * MIB), true),
+            (
+                CommitCapacityClaim::with_small_file_bytes(2 * MIB, 2 * MIB),
+                true,
+            ),
+        ] {
+            governor.try_reserve(claim).unwrap();
+            governor.accept(claim);
+            governor.finish_uncheckpointed_active();
+            assert_eq!(refresh.try_recv().is_ok(), wake);
+            governor.finish_observation(governor.begin_observation(), capacity);
+            assert_eq!(
+                governor.status().reserved_metadata_bytes(),
+                COMMIT_METADATA_FLOOR_BYTES_V1
+            );
+            assert_eq!(governor.status().reserved_data_bytes(), 0);
+            assert_eq!(governor.status().reserved_small_file_bytes(), 0);
+        }
     }
 }

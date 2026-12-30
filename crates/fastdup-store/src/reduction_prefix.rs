@@ -10,9 +10,12 @@ use std::fmt;
 use fastdup_format::ChunkId;
 use zstd::zstd_safe::DCtx;
 
+mod tables;
+pub(crate) use tables::PrefixTables;
+
 const MAXIMUM_LOGICAL_CHUNK_BYTES_V1: usize = 256 * 1_024;
 const BASE_DEPENDENCY_BYTES: usize = 32;
-const ZSTD_PREFIX_LEVEL_V1: i32 = 3;
+pub(super) const ZSTD_PREFIX_LEVEL_V1: i32 = 3;
 
 /// The logical identity of one independently decodable Base Chunk.
 ///
@@ -113,11 +116,6 @@ impl<'a> VerifiedBaseChunk<'a> {
     #[must_use]
     pub const fn reference(self) -> BaseChunkRef {
         self.reference
-    }
-
-    #[must_use]
-    pub const fn bytes(self) -> &'a [u8] {
-        self.bytes
     }
 }
 
@@ -224,13 +222,13 @@ impl ZstdPrefixEncoding {
             .map_err(|_| ZstdPrefixError::ArithmeticOverflow)?;
         validate_logical_length(logical_length)?;
 
-        let mut decoded = allocate_zeroed(logical_length)?;
+        let mut decoded = reserve_output(logical_length)?;
         let mut context = DCtx::try_create().ok_or(ZstdPrefixError::AllocationFailed)?;
         context
             .ref_prefix(base.bytes)
             .map_err(|_| ZstdPrefixError::DecompressionFailed)?;
         let written = context
-            .decompress(decoded.as_mut_slice(), &self.frame)
+            .decompress(&mut decoded, &self.frame)
             .map_err(|_| ZstdPrefixError::DecompressionFailed)?;
         if written != logical_length {
             return Err(ZstdPrefixError::DecodedLengthMismatch {
@@ -267,16 +265,14 @@ impl ZstdPrefixCodec {
     ///
     /// # Panics
     ///
-    /// Panics only if Zstd reports writing beyond the supplied destination or
-    /// if an accepted frame violates the caller-provided cap. Both conditions
-    /// are internal codec-contract assertions.
+    /// Panics if an accepted frame violates the caller-provided cap.
     pub fn encode_trial(
         base: VerifiedBaseChunk<'_>,
         target: &[u8],
         maximum_encoded_payload_bytes: usize,
     ) -> Result<Option<ZstdPrefixTrial>, ZstdPrefixError> {
         let target_id = ChunkId::of(target);
-        Self::encode_prehashed_trial(base, target_id, target, maximum_encoded_payload_bytes)
+        Self::encode_prehashed_trial(base, target_id, target, maximum_encoded_payload_bytes, None)
     }
 
     pub(crate) fn encode_prehashed_trial(
@@ -284,6 +280,7 @@ impl ZstdPrefixCodec {
         target_id: ChunkId,
         target: &[u8],
         maximum_encoded_payload_bytes: usize,
+        tables: Option<&PrefixTables>,
     ) -> Result<Option<ZstdPrefixTrial>, ZstdPrefixError> {
         validate_logical_length(target.len())?;
         let Some(maximum_frame_bytes) =
@@ -299,21 +296,17 @@ impl ZstdPrefixCodec {
             return Ok(None);
         }
 
-        let mut frame = allocate_zeroed(frame_capacity)?;
-        let Some(written) = crate::prefix_context::compress(
-            base.bytes,
-            target,
-            frame.as_mut_slice(),
-            ZSTD_PREFIX_LEVEL_V1,
-        )?
+        let mut frame = reserve_output(frame_capacity)?;
+        let prepared = tables.and_then(|cache| cache.prepare(base));
+        let Some(written) =
+            crate::prefix_context::compress(base.bytes, target, &mut frame, prepared.as_deref())?
         else {
             return Ok(None);
         };
-        assert!(
-            written <= frame_capacity,
-            "ASSERT: Zstd cannot report bytes beyond its destination"
-        );
-        frame.truncate(written);
+        // The allocator can provide more capacity than the trial permits.
+        if written > frame_capacity {
+            return Ok(None);
+        }
         if frame.is_empty() {
             return Err(ZstdPrefixError::CompressionFailed);
         }
@@ -391,12 +384,11 @@ fn validate_logical_length(length: usize) -> Result<(), ZstdPrefixError> {
     Ok(())
 }
 
-fn allocate_zeroed(length: usize) -> Result<Vec<u8>, ZstdPrefixError> {
+fn reserve_output(length: usize) -> Result<Vec<u8>, ZstdPrefixError> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
         .map_err(|_| ZstdPrefixError::AllocationFailed)?;
-    bytes.resize(length, 0);
     Ok(bytes)
 }
 
@@ -407,6 +399,32 @@ fn length_u32(length: usize) -> Result<u32, ZstdPrefixError> {
 #[cfg(test)]
 mod tests {
     use super::{VerifiedBaseChunk, ZstdPrefixCodec, ZstdPrefixError};
+
+    #[test]
+    fn decoder_rejects_mismatched_target_lengths() {
+        let base_bytes = patterned(16 * 1_024, 0);
+        let base = VerifiedBaseChunk::from_bytes(&base_bytes).expect("base is valid");
+        let target = &base_bytes[1..];
+        let mut encoding = ZstdPrefixCodec::encode_trial(base, target, target.len())
+            .expect("trial succeeds")
+            .expect("target compresses under cap")
+            .into_encoding();
+
+        encoding.logical_length += 1;
+        assert_eq!(
+            encoding.decode(base),
+            Err(ZstdPrefixError::DecodedLengthMismatch {
+                expected: target.len() + 1,
+                actual: target.len(),
+            })
+        );
+        encoding.logical_length -= 2;
+        assert!(matches!(
+            encoding.decode(base),
+            Err(ZstdPrefixError::DecompressionFailed
+                | ZstdPrefixError::DecodedLengthMismatch { .. })
+        ));
+    }
 
     #[test]
     fn corrupted_frame_never_returns_unverified_target_bytes() {

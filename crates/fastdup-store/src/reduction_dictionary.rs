@@ -116,17 +116,6 @@ impl ReductionDictionary {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Returns `false`; construction rejects empty dictionary objects.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        false
-    }
-
-    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }

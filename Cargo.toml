@@ -27,7 +27,7 @@ fastdup-copy-metrics = { path = "crates/fastdup-copy-metrics" }
 fastdup-format = { path = "crates/fastdup-format" }
 fastdup-posix = { path = "crates/fastdup-posix" }
 fastdup-store = { path = "crates/fastdup-store" }
-fastcdc = "4.0.1"
+fastcdc = "5.0.0"
 fuse3 = { version = "=0.9.0", features = ["file-lock", "tokio-runtime"] }
 futures-util = "0.3.32"
 hashbrown = "0.17.1"
@@ -37,8 +37,9 @@ lz4 = "1.28.1"
 memmap2 = "0.9.11"
 rayon = "1.11.0"
 rustix = { version = "1.1.4", features = ["fs", "process", "time"] }
+tempfile = "3.21.0"
 tokio = { version = "1.50.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-zstd = { version = "0.13.3", default-features = false, features = ["zdict_builder"] }
+zstd = { version = "0.14.6", default-features = false, features = ["zdict_builder"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -48,16 +49,21 @@ all = "deny"
 pedantic = "deny"
 
 [profile.dev]
-# This workspace has many large integration binaries. Full DWARF plus Cargo's
-# per-crate incremental object graph can otherwise consume tens of gigabytes.
-debug = 1
-incremental = false
+# Retain source locations in local builds and Cargo's incremental edit loop.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party symbols are duplicated across many integration test binaries.
+debug = 0
+
+[profile.dev.package.argon2]
+# Exercise the real password parameters without running the inner loop at -O0.
+opt-level = 3
 
 [profile.test]
-# Line-level backtraces remain available while duplicated full DWARF and the
-# incremental cache stay out of the workspace-local target directory.
-debug = 1
-incremental = false
+# Keep debug assertions and overflow checks. Opt into line-level backtraces
+# with CARGO_PROFILE_TEST_DEBUG=line-tables-only when debugging a failure.
+debug = 0
 
 [profile.release]
 debug = 1

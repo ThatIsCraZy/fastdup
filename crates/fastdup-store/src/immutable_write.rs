@@ -5,14 +5,25 @@ use std::io;
 
 use crate::StorageIo;
 
-pub(crate) const WRITE_BATCH_BYTES: usize = 1024 * 1024;
+/// Maximum payload per buffered write of a temporary immutable image.
+pub const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 
-/// Writes an already encoded image without allocating another image-sized copy.
-pub(crate) fn write_image<I: StorageIo>(storage: &I, name: &str, bytes: &[u8]) -> io::Result<()> {
-    for (ordinal, batch) in bytes.chunks(WRITE_BATCH_BYTES).enumerate() {
-        storage.write_at(name, (ordinal * WRITE_BATCH_BYTES) as u64, batch)?;
+/// Writes a fresh image or replaces an unpublished temporary left by an
+/// interrupted attempt. Only the owner of the temporary name may resume it.
+/// A final file sync is required before publication in either case.
+pub(crate) fn write_or_resume_image<I: StorageIo>(
+    storage: &I,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    match storage.create_new_unpublished_image(name, bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            write_image_unpublished(storage, name, bytes)?;
+            storage.set_len_unpublished(name, bytes.len() as u64)
+        }
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// Writes an unpublished temporary image. Its caller must fix the final length
@@ -49,28 +60,15 @@ pub(crate) fn write_new_unpublished_image_default<I: StorageIo + ?Sized>(
 pub(crate) struct ImmutableWriteBuffer {
     bytes: Vec<u8>,
     offset: u64,
-    unpublished: bool,
 }
 
 impl ImmutableWriteBuffer {
     pub(crate) fn new() -> io::Result<Self> {
-        Self::with_unpublished(false)
-    }
-
-    pub(crate) fn new_unpublished() -> io::Result<Self> {
-        Self::with_unpublished(true)
-    }
-
-    fn with_unpublished(unpublished: bool) -> io::Result<Self> {
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(WRITE_BATCH_BYTES)
             .map_err(io::Error::other)?;
-        Ok(Self {
-            bytes,
-            offset: 0,
-            unpublished,
-        })
+        Ok(Self { bytes, offset: 0 })
     }
 
     pub(crate) fn append<I: StorageIo>(
@@ -90,8 +88,40 @@ impl ImmutableWriteBuffer {
         Ok(())
     }
 
-    pub(crate) fn finish<I: StorageIo>(mut self, storage: &I, name: &str) -> io::Result<()> {
-        self.flush(storage, name)
+    /// Replaces the placeholder while the first batch is still in memory,
+    /// or patches the temporary file if streaming has already begun.
+    pub(crate) fn patch_header<I: StorageIo>(
+        &mut self,
+        storage: &I,
+        name: &str,
+        header: &[u8],
+    ) -> io::Result<()> {
+        if self.offset == 0 {
+            self.bytes
+                .get_mut(..header.len())
+                .ok_or(io::ErrorKind::InvalidInput)?
+                .copy_from_slice(header);
+            Ok(())
+        } else {
+            storage.write_unpublished_at(name, 0, header)
+        }
+    }
+
+    pub(crate) fn finish<I: StorageIo>(
+        mut self,
+        storage: &I,
+        name: &str,
+        expected: u64,
+    ) -> io::Result<()> {
+        self.flush(storage, name)?;
+        if self.offset != expected || expected == 0 {
+            return Err(io::Error::other("unexpected immutable image length"));
+        }
+        // The first batch fixes its length on both new and resumed files.
+        if self.offset > WRITE_BATCH_BYTES as u64 {
+            storage.set_len_unpublished(name, self.offset)?;
+        }
+        Ok(())
     }
 
     fn flush<I: StorageIo>(&mut self, storage: &I, name: &str) -> io::Result<()> {
@@ -100,10 +130,10 @@ impl ImmutableWriteBuffer {
                 .offset
                 .checked_add(self.bytes.len() as u64)
                 .ok_or(io::ErrorKind::InvalidInput)?;
-            if self.unpublished {
-                storage.write_unpublished_at(name, self.offset, &self.bytes)?;
+            if self.offset == 0 {
+                write_or_resume_image(storage, name, &self.bytes)?;
             } else {
-                storage.write_at(name, self.offset, &self.bytes)?;
+                storage.write_unpublished_at(name, self.offset, &self.bytes)?;
             }
             self.offset = end;
             self.bytes.clear();

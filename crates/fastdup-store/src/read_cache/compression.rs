@@ -222,15 +222,60 @@ impl VerifiedReadCache {
         self.admit_decoded_group_inner(payloads, false);
     }
 
+    /// All views of this backing were consumed by a large sequential
+    /// request. Keep first touches only in vacant DATA capacity, without
+    /// paying for another encode. Repeated demand uses normal admission.
+    pub(crate) fn admit_streamed_group(&self, payloads: Vec<VerifiedChunkPayload>) {
+        if crate::read_intent::bypass_admission()
+            || payloads.iter().any(|payload| {
+                self.unified.data_reuse_likely(crate::ReadCacheKey {
+                    identity: payload.chunk_id().bytes(),
+                    ordinal: payload.len() as u64,
+                })
+            })
+        {
+            self.admit_decoded_group(payloads);
+            return;
+        }
+        let Some(first) = payloads.first() else {
+            return;
+        };
+        self.admit_location_proofs(&payloads);
+        self.maybe_refresh_pressure();
+        if self
+            .unified
+            .data_warming_may_fit(first.backing_allocation_bytes() as u64)
+        {
+            self.compression.bypasses.fetch_add(1, Ordering::Relaxed);
+            self.admit_group(
+                payloads.into_iter().map(CachedPayload::Decoded).collect(),
+                true,
+            );
+        }
+    }
+
     pub(crate) fn admit_decoded_group_writer(&self, payloads: Vec<VerifiedChunkPayload>) {
         self.admit_decoded_group_inner(payloads, true);
     }
 
-    fn admit_decoded_group_inner(&self, payloads: Vec<VerifiedChunkPayload>, writer_warming: bool) {
+    fn admit_decoded_group_inner(
+        &self,
+        mut payloads: Vec<VerifiedChunkPayload>,
+        writer_warming: bool,
+    ) {
+        if crate::read_intent::independent() {
+            return;
+        }
+        // A newly verified physical copy still matters when the logical
+        // bytes are resident. Keep its proof before filtering duplicate
+        // siblings, and avoid recompressing bytes admission would discard.
+        self.admit_location_proofs(&payloads);
+        if !writer_warming {
+            payloads.retain(|p| !self.peek_contains(p.chunk_id(), p.len() as u64));
+        }
         if payloads.is_empty() {
             return;
         }
-        self.admit_location_proofs(&payloads);
         for payload in &payloads {
             assert!(
                 payloads[0].shares_backing_with(payload),
@@ -292,7 +337,7 @@ impl VerifiedReadCache {
                     })
                     .collect();
                 let admitted = if writer_warming {
-                    self.unified.insert_groups_writer_warming(groups)
+                    self.unified.insert_groups_warming(groups)
                 } else {
                     self.unified.insert_groups(groups)
                 };

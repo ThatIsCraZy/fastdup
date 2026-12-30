@@ -51,6 +51,12 @@ fn run_set_is_content_identified_canonical_and_byte_exact() {
     let identity = ExactIndexRunSetId::from_encoded(&encoded)
         .expect("generic envelope and Run Set payload establish one identity");
 
+    let (image, written_id) = run_set.encode_with_id().unwrap();
+    let (verified, read_id) = ExactIndexRunSet::decode_with_id(&image).unwrap();
+    assert_eq!(image, encoded);
+    assert_eq!(written_id, identity);
+    assert_eq!(read_id, identity);
+    assert_eq!(verified, run_set);
     assert_eq!(&encoded[0..8], b"FDMDOBJ1");
     assert_eq!(&encoded[12..14], &3_u16.to_le_bytes());
     assert_eq!(&encoded[4_096..4_104], b"FDXRST01");

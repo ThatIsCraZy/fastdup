@@ -27,23 +27,21 @@ being guessed at or silently lost.
 
 ## Publication
 
-The writer uses a temporary and final name in the same directory:
+The writer uses the same directory for the temporary and final names.
 
-1. create the temporary name without replacement;
-2. write a BUILDING header;
-3. write complete sealed body pages and the footer;
-4. write the SEALED header last;
-5. set the exact logical length, fully re-read through the production Container
-   v1 verifier, require byte-for-byte equality with the intended sealed image
-   plus the intended ID and generation, and sync the file;
-6. issue one Linux `renameat2(RENAME_NOREPLACE)` within an open directory;
-7. sync the directory.
+1. Pair the sealed image's ID, generation and length with its writer evidence.
+2. Create the temporary name without replacement and write the complete image
+   with its final header in place. Complete short writes in order.
+3. Ensure the exact length and sync the file. The direct publisher truncates
+   speculative XFS extents beyond EOF.
+4. Issue Linux `renameat2(RENAME_NOREPLACE)` and sync the directory. All
+   publications sharing that directory sync wait for its completion.
 
-The exact-length operation is both a correctness boundary and an XFS allocation
-boundary: it removes speculative unwritten extents beyond EOF before the object
-becomes durable. A collision never replaces existing bytes. Failure may leave a
-temporary sealed orphan, but metadata commit has not started and recovery does
-not treat that name as published.
+A collision preserves the existing bytes. Ordinary publication does not read
+the image back. Silent device corruption is detected when affected data is
+independently verified. GC relocation retains independent verification of
+the destination before deleting the source. A failed operation may leave a
+temporary orphan. Recovery ignores all temporary names.
 
 ## Durable generation allocator
 
@@ -121,7 +119,7 @@ ignored if their names do not claim the `.fdc` suffix.
 
 | Invariant | writer | recovery | deterministic fault case |
 | --- | --- | --- | --- |
-| published bytes are the intended fully sealed image | exact production re-read, ID, and generation before file sync | complete Container v1 decode | substitute another valid image on writer reread; publication fails |
+| published bytes match the sealed image | pair writer evidence, complete all writes and sync before rename | complete Container v1 decode and identity check | substitution or corruption reported as a successful write is detected on independent verification |
 | filename identity equals durable identity | both names derive from writer ID | compare canonical name with verified header/footer ID | rename a valid file to another canonical ID; recovery fails |
 | allocator never reuses a returned or observed generation | durably reserve a 1,024-generation range before returning its first value | verify the paired hash chain and require its high-water to cover every fully verified Container; use the bounded envelope scan only for legacy migration | fail-before/fail-after at every initial publication and range extension recovers legacy or one valid old/new pair and skips all pre-crash values |
 | publication never replaces | `RENAME_NOREPLACE` | at most one canonical name per ID | duplicate publish returns `AlreadyExists`; original remains byte-valid |
@@ -147,8 +145,8 @@ stored Record CRC. The complete bounded Compression Region is decoded and the
 selected logical Chunk is rehashed before any byte is returned.
 
 This is record-level demand verification, not a claim that the complete
-Container hash or Recovery Index was reread. Whole-container hashing and the
-Recovery-Index bijection remain mandatory for publication, rebuild, and scrub.
+Container hash or Recovery Index was reread. The writer constructs the structural commitment and
+Recovery-Index bijection. Rebuild and scrub verify them from durable bytes.
 Consequently the bounded reader does not emit `VerifiedChunkLocation`, which is
 reserved for complete Container verification. Persistent envelope, Record, or
 Chunk failures return a `VERIFY` error without partial data.

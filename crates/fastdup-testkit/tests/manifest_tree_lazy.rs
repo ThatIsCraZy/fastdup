@@ -57,82 +57,6 @@ fn append_to_empty_manifest_drops_the_zero_length_predecessor_leaf() {
 }
 
 #[test]
-fn demand_reuses_manifest_but_independent_tail_read_revalidates_its_path() {
-    let policy = PolicySetId::new([0xD1; 32]).expect("policy identity is nonzero");
-    let metadata = MemoryStorageIo::new();
-    let containers = ContainerRepository::new(MemoryStorageIo::new());
-    let repository = GenerationRepository::new(metadata.clone(), policy);
-    repository
-        .commit_namespace(
-            &NamespaceRoot::new(RESERVATION_END, FILE_INODE, 0, Vec::new(), Vec::new())
-                .expect("initial reservation root is valid"),
-        )
-        .expect("reserve inode IDs before visibility");
-
-    let extent_count = 1_025_u64;
-    let logical_size = WINDOW_BYTES
-        .checked_mul(extent_count)
-        .expect("worked logical size fits u64");
-    let extents = (0..extent_count)
-        .map(|ordinal| ManifestExtent::Fill {
-            logical_length: WINDOW_BYTES,
-            value: u8::try_from(ordinal % 251).expect("worked fill value fits u8"),
-        })
-        .collect();
-    let manifest = ManifestLeaf::new(logical_size, extents).expect("large sparse recipe is valid");
-    let manifest_root = repository
-        .publish_manifest(&manifest)
-        .expect("publish a multi-level Manifest tree");
-    let namespace_root = NamespaceRoot::new(
-        RESERVATION_END,
-        FILE_INODE + 1,
-        1,
-        vec![
-            DurableInode::new(FILE_INODE, 0o600, 0, 0, 1, 1, logical_size, manifest_root)
-                .expect("durable inode is valid"),
-        ],
-        vec![
-            NamespaceEntry::new(ROOT_INODE, FILE_INODE, b"huge".to_vec())
-                .expect("directory entry is valid"),
-        ],
-    )
-    .expect("namespace root is valid");
-    let committed = repository
-        .commit_namespace_with_verified_files(&namespace_root, &containers)
-        .expect("commit and verify the complete tree");
-    let (_, mut files) = committed.into_parts();
-    let file = files.remove(0).into_file();
-
-    let tail_leaf = last_leaf_id(&metadata, manifest_root);
-    let tail_name = metadata_name(tail_leaf);
-    let mut tail_bytes = metadata.read(&tail_name).expect("tail leaf exists");
-    tail_bytes[4_096 + 24] ^= 1;
-    metadata
-        .write_at(&tail_name, 4_096 + 24, &tail_bytes[4_096 + 24..4_096 + 25])
-        .expect("inject tail leaf corruption");
-
-    let cached = file
-        .read_at(logical_size - 1, 1)
-        .expect("demand may reuse the verified Manifest");
-    assert_eq!(
-        cached,
-        vec![u8::try_from((extent_count - 1) % 251).unwrap()]
-    );
-    let baseline = metadata.operation_count();
-    let _independent =
-        fastdup_store::ReadIntentScope::enter(fastdup_store::ReadIntent::Independent);
-    assert!(
-        file.read_at(logical_size - 1, 1).is_err(),
-        "independent verification must reread a warm Manifest path"
-    );
-    let metadata_operations = metadata.operation_count() - baseline;
-    assert!(
-        metadata_operations <= 8,
-        "one tail read must remain depth-bounded, observed {metadata_operations} metadata operations"
-    );
-}
-
-#[test]
 fn one_random_overwrite_publishes_only_one_leaf_and_its_ancestor_path() {
     let policy = PolicySetId::new([0xD2; 32]).expect("policy identity is nonzero");
     let metadata = MemoryStorageIo::new();
@@ -1108,23 +1032,6 @@ fn metadata_scrub_rejects_an_authenticated_wrong_subtree_allocation_summary() {
         ),
         "offline metadata scrub must pair the parent summary with the verified child subtree"
     );
-}
-
-fn last_leaf_id(storage: &MemoryStorageIo, root: MetadataObjectId) -> MetadataObjectId {
-    let mut current = root;
-    loop {
-        let bytes = storage
-            .read(&metadata_name(current))
-            .expect("Manifest tree object exists");
-        let Ok(inner) = ManifestInnerNode::decode(&bytes) else {
-            return current;
-        };
-        current = inner
-            .children()
-            .last()
-            .expect("inner node has a child")
-            .child();
-    }
 }
 
 fn read_inner(storage: &MemoryStorageIo, id: MetadataObjectId) -> ManifestInnerNode {

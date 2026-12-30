@@ -1,4 +1,4 @@
-//! Acceptance sweep for the SMB SingleStream workload.
+//! Acceptance sweep for the SMB `SingleStream` workload.
 //!
 //! The shape follows `docs/benchmarks/smb-v0.6.1-2026-09-06.md`: three serial
 //! uploads of the same image into a fresh repository, each one a single handle
@@ -113,7 +113,11 @@ fn container_bytes(data: &MemoryStorageIo) -> u64 {
     data.list_names()
         .expect("list the DATA pool")
         .iter()
-        .filter(|name| name.ends_with(".fdc"))
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "fdc")
+        })
         .map(|name| data.object_len(name).expect("published Container length"))
         .sum()
 }

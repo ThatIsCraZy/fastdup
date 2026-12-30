@@ -51,11 +51,6 @@ impl VerifiedRecordPayloads {
     }
 
     #[must_use]
-    pub fn all(&self) -> &[VerifiedChunkPayload] {
-        &self.all
-    }
-
-    #[must_use]
     pub fn into_parts(self) -> (Vec<VerifiedChunkPayload>, Vec<VerifiedChunkPayload>) {
         (self.requested, self.all)
     }
@@ -156,6 +151,10 @@ impl SealedContainerDescriptor {
             },
             intrinsic_summary,
         ))
+    }
+
+    pub(super) const fn header(self) -> ContainerHeader {
+        self.header
     }
 
     #[must_use]
@@ -400,7 +399,6 @@ impl SealedContainerDescriptor {
         let decoded = decode_encoding_record_mode(record_bytes, true, backing)?;
         let source = VerifiedIndependentRecord::new(first_location)?;
         let all = decoded
-            .chunks
             .into_iter()
             .enumerate()
             .map(|(ordinal, record)| {
@@ -451,29 +449,6 @@ impl SealedContainerDescriptor {
         self.decode_dependent_candidate_using(candidate, record_bytes, |record| record.decode(base))
     }
 
-    /// Fully validates one codec-3 candidate while reusing the identity already
-    /// proven by an independent Base decode.
-    ///
-    /// The target is still decompressed and rehashed. Only the redundant second
-    /// full Base hash is replaced by an O(1) capability comparison.
-    ///
-    /// # Errors
-    ///
-    /// Returns an Exact pairing, record, Base, codec, or integrity error.
-    pub fn decode_zstd_prefix_candidate_with_verified_base(
-        self,
-        candidate: ExactIndexEntry,
-        record_bytes: &[u8],
-        base: &VerifiedChunkPayload,
-    ) -> Result<RawRecord, FormatError> {
-        if !is_zstd_prefix_codec(candidate.location().codec_id()) {
-            return Err(FormatError::ExactLocationMismatch);
-        }
-        self.decode_dependent_candidate_using(candidate, record_bytes, |record| {
-            record.decode_with_verified_base(base)
-        })
-    }
-
     /// Fully validates any durable dependent Exact candidate with Base bytes.
     ///
     /// # Errors
@@ -488,41 +463,26 @@ impl SealedContainerDescriptor {
         self.decode_dependent_candidate_using(candidate, record_bytes, |record| record.decode(base))
     }
 
-    /// Fully validates any durable dependent candidate using an already
-    /// verified independent Base payload.
+    /// Pairs a dependent record once, resolves its authenticated Base key and
+    /// verifies the reconstructed target before returning any payload.
+    ///
+    /// The resolver must use an independent Base. Its identity and length
+    /// are checked against the paired record, including variable-length Bases.
     ///
     /// # Errors
     ///
-    /// Returns an Exact pairing, record, Base, codec, or integrity error.
-    pub fn decode_dependent_candidate_with_verified_base(
+    /// Returns an error for an invalid candidate, unavailable or mismatched
+    /// Base, corrupt record or incorrect reconstructed target.
+    pub fn decode_dependent_candidate_resolving_base(
         self,
         candidate: ExactIndexEntry,
         record_bytes: &[u8],
-        base: &VerifiedChunkPayload,
+        resolve: impl FnOnce(DependentDependency) -> Option<VerifiedChunkPayload>,
     ) -> Result<RawRecord, FormatError> {
         self.decode_dependent_candidate_using(candidate, record_bytes, |record| {
-            record.decode_with_verified_base(base)
+            let base = resolve(record.dependency).ok_or(FormatError::ExactLocationMismatch)?;
+            record.decode_with_verified_base(&base)
         })
-    }
-
-    /// Returns the authenticated Base dependency of one paired dependent
-    /// Exact candidate Record without decoding its target.
-    ///
-    /// Codec-5 Bases differ in length from their target (ADR 0103), so a
-    /// reader must take the Base length from this Record, never from the
-    /// candidate. The full decode later repeats every pairing check.
-    ///
-    /// # Errors
-    ///
-    /// Returns an Exact pairing, record, checksum, or codec error.
-    pub fn dependent_candidate_dependency(
-        self,
-        candidate: ExactIndexEntry,
-        record_bytes: &[u8],
-    ) -> Result<DependentDependency, FormatError> {
-        Ok(self
-            .pair_dependent_candidate(candidate, record_bytes)?
-            .dependency)
     }
 
     fn decode_dependent_candidate_using(
@@ -649,12 +609,14 @@ impl ContainerRecoveryEnvelope {
         if index_bytes.len() != self.recovery_index_range()?.length {
             return Err(FormatError::InvalidRecoveryIndex);
         }
-        let entries = decode_index(index_bytes, self.descriptor.layout().chunk_entry_count)?;
-        if entries
-            .iter()
-            .any(|entry| !valid_recovery_index_entry_geometry(self.descriptor.layout(), *entry))
-        {
-            return Err(FormatError::InvalidRecoveryIndex);
+        let decoded = decode_index(index_bytes, self.descriptor.layout().chunk_entry_count)?;
+        let mut entries = Vec::with_capacity(decoded.len());
+        for entry in decoded {
+            let entry = entry?;
+            if !valid_recovery_index_entry_geometry(self.descriptor.layout(), entry) {
+                return Err(FormatError::InvalidRecoveryIndex);
+            }
+            entries.push(entry);
         }
         Ok(VerifiedRecoveryIndex {
             descriptor: self.descriptor,
@@ -702,7 +664,7 @@ impl VerifiedRecoveryIndex {
             let base = resolve(record.dependency)?;
             vec![record.decode(&base)?]
         } else {
-            decode_encoding_record(record_bytes)?.chunks
+            decode_encoding_record(record_bytes)?
         };
         // Derive coordinates from the validated stored Record, never from the hint.
         let mut observed = Vec::new();
@@ -803,7 +765,6 @@ impl VerifiedRecoveryIndex {
         }
         let decoded = decode_encoding_record(record_bytes)?;
         let record = decoded
-            .chunks
             .into_iter()
             .nth(ordinal)
             .ok_or(FormatError::RecoveryIndexCandidateMismatch)?;

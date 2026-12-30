@@ -2,13 +2,13 @@
 //! page-cache advice. The aligned v1 storage envelope keeps logical length
 //! separate from physical EOF, avoiding XFS buffered truncate-tail zeroing.
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-const QUANTUM: usize = 1024 * 1024;
+const QUANTUM: usize = crate::immutable_write::WRITE_BATCH_BYTES;
 const BLOCK: usize = 4096;
 const PAYLOAD_OFFSET: u64 = 2 * BLOCK as u64;
 const PAYLOAD_OFFSET_BYTES: usize = 2 * BLOCK;
@@ -69,17 +69,30 @@ fn decode_header(bytes: &[u8], physical: u64, slot: usize) -> Option<Layout> {
 }
 
 pub(crate) fn layout(file: &File) -> io::Result<Layout> {
-    let physical = file.metadata()?.len();
-    if physical < PAYLOAD_OFFSET || !physical.is_multiple_of(BLOCK as u64) {
+    layout_with_prefix(file).map(|(layout, _)| layout)
+}
+
+/// Native Containers start at byte zero. Keep the header already read for
+/// layout discovery available to the same reader. FDIO heads are not payload.
+pub(crate) fn layout_with_prefix(file: &File) -> io::Result<(Layout, Vec<u8>)> {
+    layout_with_metadata(file, &file.metadata()?)
+}
+
+pub(crate) fn layout_with_metadata(
+    file: &File,
+    metadata: &Metadata,
+) -> io::Result<(Layout, Vec<u8>)> {
+    let physical = metadata.len();
+    if !metadata.is_file() || physical < PAYLOAD_OFFSET || !physical.is_multiple_of(BLOCK as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "repository requires aligned FDIO0001 storage; rebuild an older repository",
         ));
     }
-    let bytes = read_physical(file, 0, 2 * BLOCK)?;
+    let bytes = read_physical_snapshot(file, metadata, 0, 2 * BLOCK)?;
     let first = decode_header(&bytes[..BLOCK], physical, 0);
     let second = decode_header(&bytes[BLOCK..], physical, 1);
-    match (first, second) {
+    let layout = match (first, second) {
         (Some(a), Some(b)) if a.generation == b.generation && a.length != b.length => {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -108,14 +121,18 @@ pub(crate) fn layout(file: &File) -> io::Result<Layout> {
                 wrapped: false,
             })
         }
-    }
+    }?;
+    Ok((layout, if layout.wrapped { Vec::new() } else { bytes }))
 }
 
 pub(crate) fn initialize(file: &File) -> io::Result<Layout> {
     // Only a newly created name reaches here. Both initial heads are identical;
     // subsequent updates alternate slots and never overwrite the current head.
-    write_physical(file, 0, &header(1, 0))?;
-    write_physical(file, BLOCK as u64, &header(1, 0))?;
+    let initial = header(1, 0);
+    let mut heads = [0; PAYLOAD_OFFSET_BYTES];
+    heads[..BLOCK].copy_from_slice(&initial);
+    heads[BLOCK..].copy_from_slice(&initial);
+    write_physical(file, 0, &heads)?;
     Ok(Layout {
         length: 0,
         generation: 1,
@@ -124,53 +141,41 @@ pub(crate) fn initialize(file: &File) -> io::Result<Layout> {
     })
 }
 
-/// Creates a fresh unpublished object from one complete, length-known image
-/// with a single aligned write. The result is byte-identical to `initialize`
-/// followed by an image write and its length head: slot 0 keeps the initial
-/// head, slot 1 carries the final length at the next generation. Physical EOF
-/// is the block-rounded envelope; the caller still owes the final file sync
-/// before publication.
+/// Writes a fresh unpublished image with both heads in its first batch.
+/// The caller syncs the entire file before publication. Partial images never
+/// acquire a published name. Only a single batch plus the heads is buffered.
 pub(crate) fn write_new_image(file: &File, payload: &[u8]) -> io::Result<Layout> {
-    if file.metadata()?.len() != 0 {
+    let metadata = file.metadata()?;
+    if metadata.len() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "a new-image writer requires a freshly created object",
         ));
     }
     let length = u64::try_from(payload.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    #[cfg(test)]
-    WRITE_CALLS.with(|total| total.set(total.get() + 1));
-    let rounded = payload
-        .len()
-        .checked_add(2 * BLOCK)
-        .and_then(|total| total.checked_add(BLOCK - 1))
-        .map(|total| total / BLOCK * BLOCK)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let metadata = file.metadata()?;
-    let alignment = Alignment::cached(file, metadata.dev())?;
-    let alignment_offset = alignment.offset.max(BLOCK);
-    let mut buffer = Buffer::new(rounded, alignment.memory)?;
+    let mut alignment = Alignment::cached(file, metadata.dev())?;
+    alignment.offset = alignment.offset.max(BLOCK);
+    let size = PAYLOAD_OFFSET_BYTES + payload.len().min(QUANTUM).next_multiple_of(BLOCK);
+    let mut buffer = Buffer::new(size, alignment.memory)?;
     buffer.bytes_mut()[..BLOCK].copy_from_slice(&header(1, 0));
     buffer.bytes_mut()[BLOCK..PAYLOAD_OFFSET_BYTES].copy_from_slice(&header(2, length));
-    buffer.bytes_mut()[PAYLOAD_OFFSET_BYTES..PAYLOAD_OFFSET_BYTES + payload.len()]
-        .copy_from_slice(payload);
-    let mut done = 0;
-    while done < rounded {
-        let count = match file.write_at(&buffer.bytes()[done..], done as u64) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
+    let mut remaining = payload;
+    let mut offset = 0;
+    let mut prefix = PAYLOAD_OFFSET_BYTES;
+    loop {
+        let amount = remaining.len().min(QUANTUM);
+        let end = prefix + amount;
+        let rounded = end.next_multiple_of(BLOCK);
+        let batch = &mut buffer.bytes_mut()[..rounded];
+        batch[prefix..end].copy_from_slice(&remaining[..amount]);
+        batch[end..].fill(0);
+        write_aligned(file, offset, batch, alignment)?;
+        remaining = &remaining[amount..];
+        if remaining.is_empty() {
+            break;
         }
-        done += count;
-        if done < rounded
-            && (!done.is_multiple_of(alignment_offset) || !done.is_multiple_of(alignment.memory))
-        {
-            return Err(io::Error::other(
-                "unaligned short new-image Direct-I/O write",
-            ));
-        }
+        offset += rounded as u64;
+        prefix = 0;
     }
     Ok(Layout {
         length,
@@ -180,6 +185,7 @@ pub(crate) fn write_new_image(file: &File, payload: &[u8]) -> io::Result<Layout>
     })
 }
 
+#[cfg(test)]
 pub(crate) fn object_len(file: &File) -> io::Result<u64> {
     Ok(layout(file)?.length)
 }
@@ -195,6 +201,16 @@ pub(crate) fn read_with_layout(
     offset: u64,
     length: usize,
 ) -> io::Result<Vec<u8>> {
+    read_with_metadata(file, &file.metadata()?, layout, offset, length)
+}
+
+pub(crate) fn read_with_metadata(
+    file: &File,
+    metadata: &Metadata,
+    layout: Layout,
+    offset: u64,
+    length: usize,
+) -> io::Result<Vec<u8>> {
     let end = offset
         .checked_add(length as u64)
         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -204,7 +220,7 @@ pub(crate) fn read_with_layout(
     let physical = offset
         .checked_add(if layout.wrapped { PAYLOAD_OFFSET } else { 0 })
         .ok_or(io::ErrorKind::InvalidInput)?;
-    read_physical(file, physical, length)
+    read_physical_snapshot(file, metadata, physical, length)
 }
 
 fn set_head(file: &File, previous: Layout, length: u64, sync_head: bool) -> io::Result<Layout> {
@@ -507,8 +523,17 @@ fn read_aligned(
     Ok(())
 }
 
+#[cfg(test)]
 fn read_physical(file: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    let metadata = file.metadata()?;
+    read_physical_snapshot(file, &file.metadata()?, offset, length)
+}
+
+fn read_physical_snapshot(
+    file: &File,
+    metadata: &Metadata,
+    offset: u64,
+    length: usize,
+) -> io::Result<Vec<u8>> {
     let end = offset
         .checked_add(length as u64)
         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -590,6 +615,28 @@ fn read_into_spare_capacity(
     Ok(true)
 }
 
+fn write_aligned(file: &File, offset: u64, bytes: &[u8], alignment: Alignment) -> io::Result<()> {
+    let mut done = 0;
+    while done < bytes.len() {
+        #[cfg(test)]
+        WRITE_CALLS.with(|total| total.set(total.get() + 1));
+        let count = match file.write_at(&bytes[done..], offset + done as u64) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        done += count;
+        if done < bytes.len()
+            && (!done.is_multiple_of(alignment.offset) || !done.is_multiple_of(alignment.memory))
+        {
+            return Err(io::Error::other("unaligned short Direct-I/O write"));
+        }
+    }
+    Ok(())
+}
+
 /// The caller serializes mutation of this name. Partial edge sectors are read
 /// independently and preserved. Physical EOF always remains block aligned.
 /// The writer still owns synchronization and publication ordering.
@@ -597,8 +644,6 @@ fn write_physical(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
-    #[cfg(test)]
-    WRITE_CALLS.with(|total| total.set(total.get() + 1));
     offset
         .checked_add(bytes.len() as u64)
         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -648,23 +693,7 @@ fn write_physical(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
             )?;
         }
         buffer.bytes_mut()[skip..skip + amount].copy_from_slice(&source[..amount]);
-        let mut done = 0;
-        while done < size {
-            let count = match file.write_at(&buffer.bytes()[done..], start + done as u64) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if count == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            done += count;
-            if done < size
-                && (!done.is_multiple_of(alignment.offset)
-                    || !done.is_multiple_of(alignment.memory))
-            {
-                return Err(io::Error::other("unaligned short Direct-I/O write"));
-            }
-        }
+        write_aligned(file, start, buffer.bytes(), alignment)?;
         position += amount as u64;
         source = &source[amount..];
     }
@@ -704,6 +733,70 @@ mod tests {
     }
 
     #[test]
+    fn independent_envelopes_use_one_fresh_layout_and_reuse_only_native_headers() {
+        let fixture = Fixture::new();
+        let image = fastdup_format::SealedContainer::encode(
+            fastdup_format::ContainerId::new([0x44; 16]).unwrap(),
+            9,
+            &[&vec![0xa6; 24_576]],
+        )
+        .unwrap();
+        for (name, wrapped) in [("native.fdc", false), ("wrapped.fdc", true)] {
+            if wrapped {
+                fixture
+                    .storage
+                    .create_new_unpublished_image(name, &image)
+                    .unwrap();
+            } else {
+                std::fs::write(fixture.root.join(name), &image).unwrap();
+            }
+            READ_BYTES.set(0);
+            let fresh = fixture.storage.open_independent(name).unwrap();
+            assert_eq!(fresh.logical_len(), image.len() as u64);
+            assert_eq!(READ_BYTES.get(), 2 * BLOCK);
+            assert_eq!(fresh.read_at(0, BLOCK).unwrap(), &image[..BLOCK]);
+            let footer = image.len() - BLOCK;
+            assert_eq!(
+                fresh.read_at(footer as u64, BLOCK).unwrap(),
+                &image[footer..]
+            );
+            assert_eq!(
+                READ_BYTES.get(),
+                if wrapped { 4 * BLOCK } else { 3 * BLOCK }
+            );
+            assert_eq!(
+                fresh.read_at(footer as u64 + 1, BLOCK).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+            );
+            assert_eq!(
+                fresh
+                    .read_at(0, crate::MAX_STORAGE_RANGE_BYTES + 1)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+            );
+            drop(fresh);
+            let file = open(&fixture.root.join(name), true).unwrap();
+            write_physical(&file, 0, &[0; 2 * BLOCK]).unwrap();
+            assert!(fixture.storage.open_independent(name).is_err());
+        }
+    }
+
+    #[test]
+    fn independent_ranges_reject_short_results_and_restore_nested_intent() {
+        let _scan = crate::ReadIntentScope::enter(crate::ReadIntent::Scan);
+        let reader = crate::IndependentObject::new(4, |_, length| {
+            assert!(crate::read_intent::independent());
+            Ok(vec![0; length - 1])
+        });
+        assert_eq!(
+            reader.read_at(0, 4).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(crate::read_intent::scan());
+    }
+
+    #[test]
     fn unaligned_reads_writes_holes_and_truncation_preserve_logical_bytes() {
         let fixture = Fixture::new();
         let io = &fixture.storage;
@@ -738,7 +831,7 @@ mod tests {
             PAYLOAD_OFFSET + BLOCK as u64
         );
         io.set_len("object.fdm", 0).unwrap();
-        assert!(io.read("object.fdm").unwrap().is_empty());
+        assert_eq!(io.read("object.fdm").unwrap(), [] as [u8; 0]);
         assert_eq!(fixture.file().metadata().unwrap().len(), PAYLOAD_OFFSET);
     }
 
@@ -779,6 +872,35 @@ mod tests {
             (layout.length, layout.generation, layout.slot),
             (4167, 2, 1)
         );
+    }
+
+    #[test]
+    fn large_new_images_write_only_one_head_pair_and_zero_the_last_partial_block() {
+        let fixture = Fixture::new();
+        for length in [0, QUANTUM, QUANTUM + 1, 2 * QUANTUM + 71] {
+            let name = format!("image-{length}.fdm");
+            let payload = vec![0x57; length];
+            let before = WRITE_CALLS.with(std::cell::Cell::get);
+            let edges = WRITE_EDGE_READS.with(std::cell::Cell::get);
+            fixture
+                .storage
+                .create_new_unpublished_image(&name, &payload)
+                .unwrap();
+            assert_eq!(
+                WRITE_CALLS.with(std::cell::Cell::get) - before,
+                length.div_ceil(QUANTUM).max(1)
+            );
+            assert_eq!(WRITE_EDGE_READS.with(std::cell::Cell::get), edges);
+            let _fresh = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
+            assert_eq!(fixture.storage.read(&name).unwrap(), payload);
+            let file = open(&fixture.root.join(name), false).unwrap();
+            let physical = PAYLOAD_OFFSET_BYTES + length.next_multiple_of(BLOCK);
+            assert_eq!(file.metadata().unwrap().len(), physical as u64);
+            let last = read_physical(&file, (physical - BLOCK) as u64, BLOCK).unwrap();
+            if !length.is_multiple_of(BLOCK) {
+                assert!(last[length % BLOCK..].iter().all(|byte| *byte == 0));
+            }
+        }
     }
 
     #[test]
@@ -838,10 +960,10 @@ mod tests {
 
         let mut oversized = Vec::with_capacity(4 * BLOCK);
         assert!(!read_into_spare_capacity(&file, &mut oversized, 0, BLOCK, alignment).unwrap());
-        assert!(oversized.is_empty());
+        assert_eq!(oversized, [] as [u8; 0]);
         let mut unaligned = Vec::with_capacity(BLOCK);
         assert!(!read_into_spare_capacity(&file, &mut unaligned, 7, BLOCK, alignment).unwrap());
-        assert!(unaligned.is_empty());
+        assert_eq!(unaligned, [] as [u8; 0]);
 
         let mut past_end = Vec::with_capacity(2 * BLOCK);
         assert!(
@@ -939,6 +1061,33 @@ mod tests {
             .write_at("object.fdm", 0, &[37; BLOCK])
             .unwrap();
         let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
+        let before = READ_BYTES.get();
+        assert_eq!(
+            fixture
+                .storage
+                .read_bounded("object.fdm", BLOCK as u64 - 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            READ_BYTES.get() - before,
+            2 * BLOCK,
+            "oversized objects only require length heads"
+        );
+        let before = READ_BYTES.get();
+        assert_eq!(
+            fixture
+                .storage
+                .read_bounded("object.fdm", BLOCK as u64)
+                .unwrap()
+                .unwrap(),
+            vec![37; BLOCK]
+        );
+        assert_eq!(
+            READ_BYTES.get() - before,
+            3 * BLOCK,
+            "bounded reads use the same open layout"
+        );
         for whole in [false, true] {
             let before = READ_BYTES.with(std::cell::Cell::get);
             let bytes = if whole {
@@ -1009,19 +1158,18 @@ mod tests {
         let fixture = Fixture::new();
         let file = fixture.file();
         write(&file, 0, &[7; 70]).unwrap();
-        for (first, second) in vec![
-            (header(3, 70), header(3, 71)),
-            (header(3, BLOCK as u64 + 1), header(4, u64::MAX)),
-            (header(0, 0), header(0, 0)),
-            ([0; BLOCK], [0; BLOCK]),
-        ] {
+        let reject = |first: [u8; BLOCK], second: [u8; BLOCK]| {
             write_physical(&file, 0, &first).unwrap();
             write_physical(&file, BLOCK as u64, &second).unwrap();
             assert_eq!(
                 layout(&file).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-        }
+        };
+        reject(header(3, 70), header(3, 71));
+        reject(header(3, BLOCK as u64 + 1), header(4, u64::MAX));
+        reject(header(0, 0), header(0, 0));
+        reject([0; BLOCK], [0; BLOCK]);
         let mut reserved = header(4, 70);
         reserved[28] = 1;
         reserved[24..28].fill(0);

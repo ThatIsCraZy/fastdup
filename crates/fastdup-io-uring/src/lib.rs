@@ -23,11 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use fastdup_format::{AlignedContainerBytes, HEADER_BYTES, VerifiedContainerPublication};
-use fastdup_store::{
-    FsStorageIo, OwnedContainerPublication, PublicationSampleRange, StorageIo, StoreError,
-    publication_sample_ranges, verify_publication_sample,
-};
+use fastdup_format::{AlignedContainerBytes, VerifiedContainerPublication};
+use fastdup_store::{FsStorageIo, OwnedContainerPublication, StorageIo, StoreError};
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 
 const DEFAULT_RING_ENTRIES: u32 = 256;
@@ -68,24 +65,9 @@ impl IoUringStorageConfig {
     }
 
     #[must_use]
-    pub const fn ring_entries(self) -> NonZeroU32 {
-        self.ring_entries
-    }
-
-    #[must_use]
-    pub const fn max_inflight_bytes(self) -> NonZeroU64 {
-        self.max_inflight_bytes
-    }
-
-    #[must_use]
     pub const fn with_publication_io_mode(mut self, mode: PublicationIoMode) -> Self {
         self.publication_io_mode = mode;
         self
-    }
-
-    #[must_use]
-    pub const fn publication_io_mode(self) -> PublicationIoMode {
-        self.publication_io_mode
     }
 }
 
@@ -115,7 +97,7 @@ pub struct IoUringStorageStatus {
     borrowed_write_copy_bytes: u64,
     publication_io_mode: PublicationIoMode,
     direct_publication_write_bytes: u64,
-    direct_publication_sample_bytes: u64,
+    direct_publication_writes: u64,
 }
 
 impl IoUringStorageStatus {
@@ -185,8 +167,8 @@ impl IoUringStorageStatus {
     }
 
     #[must_use]
-    pub const fn direct_publication_sample_bytes(&self) -> u64 {
-        self.direct_publication_sample_bytes
+    pub const fn direct_publication_writes(&self) -> u64 {
+        self.direct_publication_writes
     }
 }
 
@@ -256,6 +238,13 @@ impl IoUringStorageIo {
 }
 
 impl StorageIo for IoUringStorageIo {
+    fn open_independent<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> io::Result<fastdup_store::IndependentObject<'a>> {
+        self.filesystem.open_independent(name)
+    }
+
     fn read_structure_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.filesystem.read_structure_at(name, offset, length)
     }
@@ -271,8 +260,29 @@ impl StorageIo for IoUringStorageIo {
         let _lease = self.backend.budget.acquire(bytes.len() as u64)?;
         self.filesystem.write_at(name, offset, bytes)
     }
+
+    fn write_unpublished_at(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let _lease = self.backend.budget.acquire(bytes.len() as u64)?;
+        self.filesystem.write_unpublished_at(name, offset, bytes)
+    }
+
+    fn set_len_unpublished(&self, name: &str, length: u64) -> io::Result<()> {
+        self.filesystem.set_len_unpublished(name, length)
+    }
+
+    fn create_new_unpublished_image(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        // The synchronous filesystem adapter reuses a single bounded batch.
+        let batch = bytes.len().min(fastdup_store::IMMUTABLE_WRITE_BATCH_BYTES);
+        let _lease = self.backend.budget.acquire(batch as u64)?;
+        self.filesystem.create_new_unpublished_image(name, bytes)
+    }
+
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         self.filesystem.read(name)
+    }
+
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
+        self.filesystem.read_bounded(name, maximum)
     }
 
     fn object_len(&self, name: &str) -> io::Result<u64> {
@@ -281,6 +291,10 @@ impl StorageIo for IoUringStorageIo {
 
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.filesystem.read_exact_at(name, offset, length)
+    }
+
+    fn read_record_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.filesystem.read_record_at(name, offset, length)
     }
 
     fn list_names(&self) -> io::Result<Vec<String>> {
@@ -321,8 +335,7 @@ impl StorageIo for IoUringStorageIo {
         let temporary_name = publication.temporary_name().to_owned();
         let published_name = publication.published_name().to_owned();
         let mut options = OpenOptions::new();
-        options.create_new(true).read(true).write(true);
-        let resolved_io_mode = PublicationIoMode::Direct;
+        options.create_new(true).write(true);
         options.custom_flags(libc::O_DIRECT);
         let file = options.open(self.path(&temporary_name)?)?;
         let directory = File::open(self.filesystem.root())?;
@@ -332,7 +345,6 @@ impl StorageIo for IoUringStorageIo {
                 directory,
                 old_name: c_name(&temporary_name)?,
                 new_name: c_name(&published_name)?,
-                io_mode: resolved_io_mode,
             },
             publication,
             lease,
@@ -533,10 +545,10 @@ impl ActiveBackend {
                 .worker
                 .direct_publication_write_bytes
                 .load(Ordering::Relaxed),
-            direct_publication_sample_bytes: self
+            direct_publication_writes: self
                 .counters
                 .worker
-                .direct_publication_sample_bytes
+                .direct_publication_writes
                 .load(Ordering::Relaxed),
         }
     }
@@ -640,6 +652,7 @@ fn require_publication_opcodes(ring: &IoUring) -> io::Result<()> {
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
     for (name, code) in [
+        #[cfg(test)]
         ("READ", opcode::Read::CODE),
         ("WRITE", opcode::Write::CODE),
         ("FSYNC", opcode::Fsync::CODE),
@@ -671,7 +684,7 @@ struct WorkerCounters {
     root_sync_submissions: AtomicU64,
     owned_publications_completed: AtomicU64,
     direct_publication_write_bytes: AtomicU64,
-    direct_publication_sample_bytes: AtomicU64,
+    direct_publication_writes: AtomicU64,
 }
 
 #[derive(Default)]
@@ -786,26 +799,12 @@ struct PublicationTarget {
     directory: File,
     old_name: CString,
     new_name: CString,
-    io_mode: PublicationIoMode,
 }
 
+#[derive(Clone, Copy)]
 enum PublishPhase {
-    Building {
-        progress: usize,
-    },
-    Body {
-        progress: usize,
-    },
-    SealedHeader {
-        progress: usize,
-    },
+    Write { progress: usize },
     SetLength,
-    SampleRead {
-        ordinal: usize,
-        range: PublicationSampleRange,
-        bytes: AlignedContainerBytes,
-        progress: usize,
-    },
     FileSync,
     Rename,
 }
@@ -816,9 +815,7 @@ struct PublishOperation {
     old_name: CString,
     new_name: CString,
     sealed_length: usize,
-    building_header: AlignedContainerBytes,
     sealed: AlignedContainerBytes,
-    publication_io_mode: PublicationIoMode,
     phase: PublishPhase,
     verified: Option<VerifiedContainerPublication>,
     lease: Option<BudgetLease>,
@@ -837,17 +834,8 @@ impl PublishOperation {
             directory,
             old_name,
             new_name,
-            io_mode: publication_io_mode,
         } = target;
-        let (
-            container_id,
-            container_generation,
-            building_header,
-            sealed,
-            verified,
-            temporary_name,
-            published_name,
-        ) = publication.into_parts();
+        let (sealed, verified, temporary_name, published_name) = publication.into_parts();
         assert_eq!(
             old_name.as_bytes(),
             temporary_name.as_bytes(),
@@ -858,20 +846,6 @@ impl PublishOperation {
             published_name.as_bytes(),
             "ASSERT: owned publisher final name is paired"
         );
-        assert!(
-            sealed.len() > HEADER_BYTES,
-            "ASSERT: owned publisher receives a complete sealed Container"
-        );
-        assert_eq!(
-            verified.header().container_id(),
-            container_id,
-            "ASSERT: writer evidence keeps the owned Container identity"
-        );
-        assert_eq!(
-            verified.header().container_generation(),
-            container_generation,
-            "ASSERT: writer evidence keeps the owned Container generation"
-        );
         let sealed_length = sealed.len();
         Self {
             file,
@@ -879,27 +853,18 @@ impl PublishOperation {
             old_name,
             new_name,
             sealed_length,
-            building_header,
             sealed,
-            publication_io_mode,
-            phase: PublishPhase::Building { progress: 0 },
+            phase: PublishPhase::Write { progress: 0 },
             verified: Some(verified),
             lease: Some(lease),
             reply: Some(reply),
         }
     }
 
-    fn entry(&mut self) -> io::Result<squeue::Entry> {
-        match &mut self.phase {
-            PublishPhase::Building { progress } => {
-                write_entry(&self.file, &self.building_header[*progress..], *progress)
-            }
-            PublishPhase::Body { progress } => {
-                let body = &self.sealed[HEADER_BYTES + *progress..];
-                write_entry(&self.file, body, HEADER_BYTES + *progress)
-            }
-            PublishPhase::SealedHeader { progress } => {
-                write_entry(&self.file, &self.sealed[*progress..HEADER_BYTES], *progress)
+    fn entry(&self) -> io::Result<squeue::Entry> {
+        match self.phase {
+            PublishPhase::Write { progress } => {
+                write_entry(&self.file, &self.sealed[progress..], progress)
             }
             PublishPhase::SetLength => Ok(opcode::Ftruncate::new(
                 types::Fd(self.file.as_raw_fd()),
@@ -907,18 +872,6 @@ impl PublishOperation {
                     .expect("ASSERT: bounded Container length fits u64"),
             )
             .build()),
-            PublishPhase::SampleRead {
-                range,
-                bytes,
-                progress,
-                ..
-            } => {
-                let offset = usize::try_from(range.offset())
-                    .map_err(|_| invalid_input("publication sample offset does not fit usize"))?
-                    .checked_add(*progress)
-                    .ok_or_else(|| invalid_input("publication sample offset overflow"))?;
-                read_entry(&self.file, &mut bytes[*progress..], offset)
-            }
             PublishPhase::FileSync => {
                 Ok(opcode::Fsync::new(types::Fd(self.file.as_raw_fd())).build())
             }
@@ -946,46 +899,43 @@ impl PublishOperation {
         }
         let transferred = usize::try_from(result)
             .expect("ASSERT: nonnegative owned-publisher CQE result fits usize");
-        if self.publication_io_mode == PublicationIoMode::Direct {
-            match &self.phase {
-                PublishPhase::Building { .. }
-                | PublishPhase::Body { .. }
-                | PublishPhase::SealedHeader { .. } => {
-                    counters.worker.direct_publication_write_bytes.fetch_add(
-                        u64::try_from(transferred)
-                            .expect("ASSERT: Direct-I/O write count fits u64"),
-                        Ordering::Relaxed,
-                    );
+        match self.phase {
+            PublishPhase::Write { mut progress } => {
+                counters
+                    .worker
+                    .direct_publication_writes
+                    .fetch_add(1, Ordering::Relaxed);
+                counters.worker.direct_publication_write_bytes.fetch_add(
+                    u64::try_from(transferred).expect("ASSERT: Direct-I/O write count fits u64"),
+                    Ordering::Relaxed,
+                );
+                if !advance_write(
+                    &mut progress,
+                    self.sealed_length,
+                    transferred,
+                    &mut self.reply,
+                ) {
+                    return OperationCompletion::Done;
                 }
-                PublishPhase::SampleRead { .. } => {
-                    counters.worker.direct_publication_sample_bytes.fetch_add(
-                        u64::try_from(transferred)
-                            .expect("ASSERT: Direct-I/O sample count fits u64"),
-                        Ordering::Relaxed,
-                    );
+                if progress == self.sealed_length {
+                    // Only the last write CQE releases the buffer and its lease.
+                    // A partial image can never advance to the publication barriers.
+                    self.sealed = AlignedContainerBytes::empty();
+                    self.lease = None;
+                    self.phase = PublishPhase::SetLength;
+                } else {
+                    self.phase = PublishPhase::Write { progress };
                 }
-                PublishPhase::SetLength | PublishPhase::FileSync | PublishPhase::Rename => {}
-            }
-        }
-        match std::mem::replace(&mut self.phase, PublishPhase::FileSync) {
-            PublishPhase::Building { progress } => self.complete_building(progress, transferred),
-            PublishPhase::Body { progress } => self.complete_body(progress, transferred),
-            PublishPhase::SealedHeader { progress } => {
-                self.complete_sealed_header(progress, transferred)
+                self.pending()
             }
             PublishPhase::SetLength => {
                 assert_eq!(
                     result, 0,
                     "ASSERT: owned publisher truncate succeeds with zero"
                 );
-                self.begin_sample_reads()
+                self.phase = PublishPhase::FileSync;
+                self.pending()
             }
-            PublishPhase::SampleRead {
-                ordinal,
-                range,
-                bytes,
-                progress,
-            } => self.complete_sample_read(ordinal, range, bytes, progress, transferred),
             PublishPhase::FileSync => {
                 assert_eq!(
                     result, 0,
@@ -1017,139 +967,6 @@ impl PublishOperation {
         }
     }
 
-    fn complete_building(mut self, mut progress: usize, transferred: usize) -> OperationCompletion {
-        if !advance_write(
-            &mut progress,
-            self.building_header.len(),
-            transferred,
-            &mut self.reply,
-        ) {
-            return OperationCompletion::Done;
-        }
-        self.phase = if progress == self.building_header.len() {
-            PublishPhase::Body { progress: 0 }
-        } else {
-            PublishPhase::Building { progress }
-        };
-        self.pending()
-    }
-
-    fn complete_body(mut self, mut progress: usize, transferred: usize) -> OperationCompletion {
-        let body_length = self.sealed.len() - HEADER_BYTES;
-        if !advance_write(&mut progress, body_length, transferred, &mut self.reply) {
-            return OperationCompletion::Done;
-        }
-        self.phase = if progress == body_length {
-            PublishPhase::SealedHeader { progress: 0 }
-        } else {
-            PublishPhase::Body { progress }
-        };
-        self.pending()
-    }
-
-    fn complete_sealed_header(
-        mut self,
-        mut progress: usize,
-        transferred: usize,
-    ) -> OperationCompletion {
-        if !advance_write(&mut progress, HEADER_BYTES, transferred, &mut self.reply) {
-            return OperationCompletion::Done;
-        }
-        if progress != HEADER_BYTES {
-            self.phase = PublishPhase::SealedHeader { progress };
-            return self.pending();
-        }
-        self.phase = PublishPhase::SetLength;
-        self.pending()
-    }
-
-    fn begin_sample_reads(mut self) -> OperationCompletion {
-        let ranges = match publication_sample_ranges(self.sealed_length) {
-            Ok(ranges) => ranges,
-            Err(error) => {
-                self.fail(error);
-                return OperationCompletion::Done;
-            }
-        };
-        let bytes = match allocate_sample_buffer(ranges[0].length()) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.fail(error);
-                return OperationCompletion::Done;
-            }
-        };
-        self.phase = PublishPhase::SampleRead {
-            ordinal: 0,
-            range: ranges[0],
-            bytes,
-            progress: 0,
-        };
-        self.pending()
-    }
-
-    fn complete_sample_read(
-        mut self,
-        ordinal: usize,
-        range: PublicationSampleRange,
-        bytes: AlignedContainerBytes,
-        mut progress: usize,
-        transferred: usize,
-    ) -> OperationCompletion {
-        let remaining = bytes.len() - progress;
-        assert!(
-            transferred <= remaining,
-            "ASSERT: owned publisher read CQE cannot exceed its request"
-        );
-        if transferred == 0 && remaining != 0 {
-            self.fail(StoreError::Io(io::Error::from(
-                io::ErrorKind::UnexpectedEof,
-            )));
-            return OperationCompletion::Done;
-        }
-        progress += transferred;
-        if progress != bytes.len() {
-            self.phase = PublishPhase::SampleRead {
-                ordinal,
-                range,
-                bytes,
-                progress,
-            };
-            return self.pending();
-        }
-        if let Err(error) = verify_publication_sample(&self.sealed, range, &bytes) {
-            self.fail(error);
-            return OperationCompletion::Done;
-        }
-        let ranges = match publication_sample_ranges(self.sealed_length) {
-            Ok(ranges) => ranges,
-            Err(error) => {
-                self.fail(error);
-                return OperationCompletion::Done;
-            }
-        };
-        let next = ordinal + 1;
-        if let Some(range) = ranges.get(next).copied() {
-            let bytes = match allocate_sample_buffer(range.length()) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    self.fail(error);
-                    return OperationCompletion::Done;
-                }
-            };
-            self.phase = PublishPhase::SampleRead {
-                ordinal: next,
-                range,
-                bytes,
-                progress: 0,
-            };
-            return self.pending();
-        }
-        self.sealed = AlignedContainerBytes::empty();
-        self.lease = None;
-        self.phase = PublishPhase::FileSync;
-        self.pending()
-    }
-
     fn pending(self) -> OperationCompletion {
         OperationCompletion::Pending(Operation::PublishOwned(Box::new(self)))
     }
@@ -1159,15 +976,6 @@ impl PublishOperation {
             let _ = reply.send(Err(error));
         }
     }
-}
-
-fn allocate_sample_buffer(length: usize) -> Result<AlignedContainerBytes, StoreError> {
-    if length == 0 || !length.is_multiple_of(HEADER_BYTES) {
-        return Err(StoreError::Io(invalid_input(
-            "publication sample is not Direct-I/O aligned",
-        )));
-    }
-    Ok(AlignedContainerBytes::zeroed(length))
 }
 
 struct PublishReady {
@@ -1703,18 +1511,6 @@ fn write_entry(file: &File, bytes: &[u8], offset: usize) -> io::Result<squeue::E
     )
 }
 
-fn read_entry(file: &File, bytes: &mut [u8], offset: usize) -> io::Result<squeue::Entry> {
-    let length = u32::try_from(bytes.len())
-        .map_err(|_| invalid_input("one owned-publisher read exceeds u32"))?;
-    let offset = u64::try_from(offset)
-        .map_err(|_| invalid_input("owned-publisher read offset does not fit u64"))?;
-    Ok(
-        opcode::Read::new(types::Fd(file.as_raw_fd()), bytes.as_mut_ptr(), length)
-            .offset(offset)
-            .build(),
-    )
-}
-
 fn advance_write(
     progress: &mut usize,
     total: usize,
@@ -1779,8 +1575,60 @@ fn invalid_input(message: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-mod read_completion_tests {
+mod completion_tests {
     use super::*;
+
+    #[test]
+    fn short_image_writes_keep_the_budget_until_completion_and_fail_closed() {
+        let budget = Arc::new(InflightBudget::new(8192));
+        let counters = Counters::default();
+        for last in [4096, 0, -libc::EIO] {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let operation = PublishOperation {
+                file: File::open("/dev/null").unwrap(),
+                directory: None,
+                old_name: CString::new("temporary").unwrap(),
+                new_name: CString::new("published").unwrap(),
+                sealed_length: 8192,
+                sealed: AlignedContainerBytes::zeroed(8192),
+                phase: PublishPhase::Write { progress: 0 },
+                verified: None,
+                lease: Some(budget.acquire(8192).unwrap()),
+                reply: Some(reply),
+            };
+            let OperationCompletion::Pending(Operation::PublishOwned(partial)) =
+                operation.complete(4096, &counters)
+            else {
+                panic!("short write must resume at the next byte");
+            };
+            assert!(matches!(
+                partial.phase,
+                PublishPhase::Write { progress: 4096 }
+            ));
+            assert_eq!(partial.sealed.len(), 8192);
+            assert_eq!(budget.used.load(Ordering::Relaxed), 8192);
+            assert!(receive.try_recv().is_err());
+            match partial.complete(last, &counters) {
+                OperationCompletion::Pending(Operation::PublishOwned(done)) if last == 4096 => {
+                    assert!(matches!(done.phase, PublishPhase::SetLength));
+                    assert!(done.sealed.is_empty());
+                    assert!(receive.try_recv().is_err());
+                }
+                OperationCompletion::Done if last <= 0 => {
+                    let Err(StoreError::Io(error)) = receive.recv().unwrap() else {
+                        panic!("failed write must report an I/O error");
+                    };
+                    if last == 0 {
+                        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+                    } else {
+                        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+                    }
+                }
+                _ => panic!("a partial image cannot reach sync or rename"),
+            }
+            assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+        }
+    }
 
     #[test]
     fn partial_read_cqes_expose_bytes_only_after_full_success_and_release_errors() {

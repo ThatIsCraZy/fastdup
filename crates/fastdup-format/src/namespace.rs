@@ -3,7 +3,10 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::metadata::{NAMESPACE_ROOT_KIND, decode_metadata_object, encode_metadata_object};
+use crate::metadata::{
+    NAMESPACE_ROOT_KIND, VerifiedMetadataObject, decode_metadata_object, encode_metadata_object,
+    encode_metadata_object_with_id,
+};
 use crate::{MetadataFormatError, MetadataObjectId};
 
 pub const NAMESPACE_ROOT_HEADER_BYTES: usize = 128;
@@ -1062,8 +1065,12 @@ impl NamespaceRoot {
             let encoded = encoded_shards
                 .get(&reference.object_id)
                 .ok_or(MetadataFormatError::InvalidPayload)?;
+            let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), encoded.borrow())?;
+            if object.id != reference.object_id {
+                return Err(MetadataFormatError::ObjectIdMismatch);
+            }
             if reference.kind == SHARD_KIND_INODE {
-                let shard = decode_inode_shard(encoded.borrow())?;
+                let shard = decode_inode_shard(object)?;
                 if u32::try_from(shard.len()) != Ok(reference.record_count)
                     || shard[0].inode != reference.first_key
                 {
@@ -1071,7 +1078,7 @@ impl NamespaceRoot {
                 }
                 inodes.extend(shard);
             } else {
-                let shard = decode_entry_shard(encoded.borrow())?;
+                let shard = decode_entry_shard(object)?;
                 if u32::try_from(shard.len()) != Ok(reference.record_count)
                     || shard[0].parent_inode != reference.first_key
                     || u32::try_from(shard[0].name.len()) != Ok(reference.first_name_length)
@@ -1110,6 +1117,10 @@ impl NamespaceGraphRoot {
     /// Rejects any envelope, field, partition, or bound violation.
     pub fn decode(bytes: &[u8]) -> Result<Self, MetadataFormatError> {
         let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), bytes)?;
+        Self::decode_verified(object)
+    }
+
+    fn decode_verified(object: VerifiedMetadataObject<'_>) -> Result<Self, MetadataFormatError> {
         let payload = object.payload;
         if payload.len() < NAMESPACE_GRAPH_HEADER_BYTES_V2
             || &payload[0..8] != NAMESPACE_GRAPH_MAGIC_V2
@@ -1215,21 +1226,6 @@ impl NamespaceGraphRoot {
         &self.shards
     }
 
-    #[must_use]
-    pub const fn inode_reservation_end(&self) -> u64 {
-        self.inode_reservation_end
-    }
-
-    #[must_use]
-    pub const fn inode_allocation_cursor(&self) -> u64 {
-        self.inode_allocation_cursor
-    }
-
-    #[must_use]
-    pub const fn namespace_mutation_sequence(&self) -> u64 {
-        self.namespace_mutation_sequence
-    }
-
     /// Reconstructs the bounded graph payload and extracts only the child
     /// Metadata identities needed by exact Metadata marking.
     ///
@@ -1262,7 +1258,11 @@ impl NamespaceGraphRoot {
             let encoded = encoded_shards
                 .get(&reference.object_id)
                 .ok_or(MetadataFormatError::InvalidPayload)?;
-            let shard = decode_inode_shard(encoded.borrow())?;
+            let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), encoded.borrow())?;
+            if object.id != reference.object_id {
+                return Err(MetadataFormatError::ObjectIdMismatch);
+            }
+            let shard = decode_inode_shard(object)?;
             if u32::try_from(shard.len()) != Ok(reference.record_count)
                 || shard[0].inode != reference.first_key
             {
@@ -1321,34 +1321,45 @@ pub fn decode_namespace_object_references(
     encoded: &[u8],
 ) -> Result<NamespaceObjectReferences, MetadataFormatError> {
     let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), encoded)?;
-    let magic = object
-        .payload
-        .get(..8)
-        .ok_or(MetadataFormatError::InvalidPayload)?;
-    if magic == NAMESPACE_GRAPH_MAGIC_V2 {
-        let root = NamespaceGraphRoot::decode(encoded)?;
-        Ok(NamespaceObjectReferences::GraphRoot(
-            root.shards
-                .iter()
-                .map(|reference| reference.object_id)
-                .collect(),
-        ))
-    } else if magic == INODE_SHARD_MAGIC {
-        Ok(NamespaceObjectReferences::InodeShard(
-            decode_inode_shard(encoded)?
-                .into_iter()
-                .filter_map(|inode| {
-                    inode
-                        .manifest_root
-                        .map(|manifest_root| (manifest_root, inode.logical_size))
-                })
-                .collect(),
-        ))
-    } else if magic == ENTRY_SHARD_MAGIC {
-        decode_entry_shard(encoded)?;
-        Ok(NamespaceObjectReferences::EntryShard)
-    } else {
-        Err(MetadataFormatError::InvalidPayload)
+    object.namespace_references()
+}
+
+impl VerifiedMetadataObject<'_> {
+    /// Decodes outgoing references from a verified namespace envelope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different kind, invalid namespace magic or malformed records.
+    pub fn namespace_references(self) -> Result<NamespaceObjectReferences, MetadataFormatError> {
+        let magic = self
+            .payload_for(NAMESPACE_ROOT_KIND)?
+            .get(..8)
+            .ok_or(MetadataFormatError::InvalidPayload)?;
+        if magic == NAMESPACE_GRAPH_MAGIC_V2 {
+            let root = NamespaceGraphRoot::decode_verified(self)?;
+            Ok(NamespaceObjectReferences::GraphRoot(
+                root.shards
+                    .iter()
+                    .map(|reference| reference.object_id)
+                    .collect(),
+            ))
+        } else if magic == INODE_SHARD_MAGIC {
+            Ok(NamespaceObjectReferences::InodeShard(
+                decode_inode_shard(self)?
+                    .into_iter()
+                    .filter_map(|inode| {
+                        inode
+                            .manifest_root
+                            .map(|manifest_root| (manifest_root, inode.logical_size))
+                    })
+                    .collect(),
+            ))
+        } else if magic == ENTRY_SHARD_MAGIC {
+            decode_entry_shard(self)?;
+            Ok(NamespaceObjectReferences::EntryShard)
+        } else {
+            Err(MetadataFormatError::InvalidPayload)
+        }
     }
 }
 
@@ -1384,19 +1395,11 @@ fn encode_namespace_graph(
     // its checksum and BLAKE3 identity are computed on the shared worker pool.
     let encoded_inodes = inode_ranges
         .par_iter()
-        .map(|range| {
-            let bytes = encode_inode_shard(&root.inodes[range.clone()])?;
-            let object_id = MetadataObjectId::from_encoded(&bytes)?;
-            Ok((object_id, bytes))
-        })
+        .map(|range| encode_inode_shard(&root.inodes[range.clone()]))
         .collect::<Result<Vec<_>, MetadataFormatError>>()?;
     let encoded_entries = entry_ranges
         .par_iter()
-        .map(|range| {
-            let bytes = encode_entry_shard(&root.entries[range.clone()])?;
-            let object_id = MetadataObjectId::from_encoded(&bytes)?;
-            Ok((object_id, bytes))
-        })
+        .map(|range| encode_entry_shard(&root.entries[range.clone()]))
         .collect::<Result<Vec<_>, MetadataFormatError>>()?;
 
     let mut refs = Vec::with_capacity(inode_ranges.len() + entry_ranges.len());
@@ -1406,7 +1409,7 @@ fn encode_namespace_graph(
     // the durable operation sequence would stop being a function of the work.
     let mut shards = Vec::with_capacity(inode_ranges.len() + entry_ranges.len());
     let mut published = BTreeSet::new();
-    for (range, (object_id, bytes)) in inode_ranges.iter().zip(encoded_inodes) {
+    for (range, (bytes, object_id)) in inode_ranges.iter().zip(encoded_inodes) {
         refs.push(NamespaceShardRef {
             kind: SHARD_KIND_INODE,
             record_count: u32::try_from(range.len())
@@ -1419,7 +1422,7 @@ fn encode_namespace_graph(
             shards.push(EncodedNamespaceShard { object_id, bytes });
         }
     }
-    for (range, (object_id, bytes)) in entry_ranges.iter().zip(encoded_entries) {
+    for (range, (bytes, object_id)) in entry_ranges.iter().zip(encoded_entries) {
         let first = &root.entries[range.start];
         refs.push(NamespaceShardRef {
             kind: SHARD_KIND_ENTRY,
@@ -2121,7 +2124,7 @@ fn validate_acl(value: &[u8]) -> Result<(), MetadataFormatError> {
     let mut named = BTreeSet::new();
     let mut has_named = false;
     let mut previous_order = None;
-    for entry in value[4..].chunks_exact(8) {
+    for entry in value[4..].as_chunks::<8>().0 {
         let tag = get_u16(entry, 0);
         let permissions = get_u16(entry, 2);
         let id = get_u32(entry, 4);
@@ -2283,7 +2286,9 @@ fn inode_shard_record_bytes(inode: &DurableInode) -> usize {
     bytes
 }
 
-fn encode_inode_shard(inodes: &[DurableInode]) -> Result<Vec<u8>, MetadataFormatError> {
+fn encode_inode_shard(
+    inodes: &[DurableInode],
+) -> Result<(Vec<u8>, MetadataObjectId), MetadataFormatError> {
     if inodes.is_empty() {
         return Err(MetadataFormatError::InvalidPayload);
     }
@@ -2382,7 +2387,7 @@ fn encode_inode_shard(inodes: &[DurableInode]) -> Result<Vec<u8>, MetadataFormat
         cursor, payload_length,
         "ASSERT: shard preflight matches the encoder cursor"
     );
-    encode_metadata_object(NAMESPACE_ROOT_KIND, &payload)
+    encode_metadata_object_with_id(NAMESPACE_ROOT_KIND, &payload)
 }
 
 fn encode_inode_fixed_record(record: &mut [u8], inode: &DurableInode) {
@@ -2408,7 +2413,9 @@ fn encode_inode_fixed_record(record: &mut [u8], inode: &DurableInode) {
     put_u32(record, 72, inode.file_flags);
 }
 
-fn encode_entry_shard(entries: &[NamespaceEntry]) -> Result<Vec<u8>, MetadataFormatError> {
+fn encode_entry_shard(
+    entries: &[NamespaceEntry],
+) -> Result<(Vec<u8>, MetadataObjectId), MetadataFormatError> {
     if entries.is_empty() {
         return Err(MetadataFormatError::InvalidPayload);
     }
@@ -2467,12 +2474,13 @@ fn encode_entry_shard(entries: &[NamespaceEntry]) -> Result<Vec<u8>, MetadataFor
         cursor, payload_length,
         "ASSERT: entry shard preflight matches the encoder cursor"
     );
-    encode_metadata_object(NAMESPACE_ROOT_KIND, &payload)
+    encode_metadata_object_with_id(NAMESPACE_ROOT_KIND, &payload)
 }
 
-fn decode_inode_shard(encoded: &[u8]) -> Result<Vec<DurableInode>, MetadataFormatError> {
-    let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), encoded)?;
-    let payload = object.payload;
+fn decode_inode_shard(
+    object: VerifiedMetadataObject<'_>,
+) -> Result<Vec<DurableInode>, MetadataFormatError> {
+    let payload = object.payload_for(NAMESPACE_ROOT_KIND)?;
     if payload.len() < INODE_SHARD_HEADER_BYTES
         || &payload[0..8] != INODE_SHARD_MAGIC
         || get_u16(payload, 8) != NAMESPACE_SHARD_VERSION_V2
@@ -2604,9 +2612,10 @@ fn decode_shard_posix_metadata(
     Ok(())
 }
 
-fn decode_entry_shard(encoded: &[u8]) -> Result<Vec<NamespaceEntry>, MetadataFormatError> {
-    let object = decode_metadata_object(Some(NAMESPACE_ROOT_KIND), encoded)?;
-    let payload = object.payload;
+fn decode_entry_shard(
+    object: VerifiedMetadataObject<'_>,
+) -> Result<Vec<NamespaceEntry>, MetadataFormatError> {
+    let payload = object.payload_for(NAMESPACE_ROOT_KIND)?;
     if payload.len() < ENTRY_SHARD_HEADER_BYTES
         || &payload[0..8] != ENTRY_SHARD_MAGIC
         || get_u16(payload, 8) != NAMESPACE_SHARD_VERSION_V2

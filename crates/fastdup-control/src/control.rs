@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt as _;
@@ -1746,7 +1747,11 @@ fn share_capacity_revision(
         digest.update(identity.map_or(0, |value| value.handoff_uid).to_le_bytes());
         digest.update(identity.map_or(0, |value| value.handoff_gid).to_le_bytes());
     }
-    format!("{:x}", digest.finalize())
+    let mut revision = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(&mut revision, "{byte:02x}").expect("writing to a String is infallible");
+    }
+    revision
 }
 
 fn sync_share_capacities(
@@ -2153,7 +2158,10 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.code, "repository_uninitialized");
-        assert!(store.shares().unwrap().is_empty());
+        assert_eq!(
+            store.shares().unwrap(),
+            [] as [crate::shares::ShareSettings; 0]
+        );
         assert!(!directory.path().join("shares.conf").exists());
     }
 
@@ -2261,6 +2269,10 @@ mod tests {
 
     #[test]
     fn share_capacity_revision_is_order_independent_and_capacity_sensitive() {
+        assert_eq!(
+            share_capacity_revision(&[], None, None),
+            "070924b5f1601bc8cffce2155058c45eaba1e5bf6aa60ecce50d3cbd21908383"
+        );
         let mut first = test_share("one");
         let second = test_share("two");
         let initial = share_capacity_revision(&[first.clone(), second.clone()], None, None);

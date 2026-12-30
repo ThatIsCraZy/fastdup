@@ -147,3 +147,6 @@ features = [
     "derive",
     "std",
 ]
+
+# Keep upstream lint settings for the vendored crate.
+[lints]

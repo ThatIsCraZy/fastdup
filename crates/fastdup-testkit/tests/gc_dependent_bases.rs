@@ -725,6 +725,10 @@ fn online_gc_relocates_a_base_pinned_by_an_unindexed_dependent() {
     fixture.publish_dependents(0x82, &[(&indexed_base, &indexed_target)]);
     let committed = fixture.commit_files(&[&indexed_target], 1);
     let maintenance = fixture.maintenance();
+    assert!(
+        scrub_pins(&fixture).is_empty(),
+        "an indexed dependent needs no extra startup pin"
+    );
     fixture.publish_dependents(0x83, &[(&base, &target)]);
 
     let collector = scrub_pins(&fixture);

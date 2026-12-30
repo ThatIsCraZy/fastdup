@@ -82,17 +82,6 @@ impl PreparedZstdPrefixRecord {
             destination,
         )
     }
-
-    /// Returns the dependency-plus-frame bytes used by the v1 cost policy.
-    #[must_use]
-    pub fn encoded_payload_bytes(&self) -> usize {
-        32 + self.frame.len()
-    }
-
-    #[must_use]
-    pub const fn target_id(&self) -> ChunkId {
-        self.target_id
-    }
 }
 
 /// The durable codec selected for one prepared dependent record.
@@ -118,16 +107,6 @@ impl SparseXorRun {
             logical_offset,
             length,
         }
-    }
-
-    #[must_use]
-    pub const fn logical_offset(self) -> u32 {
-        self.logical_offset
-    }
-
-    #[must_use]
-    pub const fn length(self) -> u32 {
-        self.length
     }
 }
 
@@ -155,21 +134,6 @@ impl PreparedSparseXorRecord {
             &self.xor_bytes,
             destination,
         )
-    }
-
-    /// Returns the dependency, run table and XOR bytes charged by the v1 cost
-    /// policy.
-    #[must_use]
-    pub fn encoded_payload_bytes(&self) -> usize {
-        32_usize
-            .saturating_add(4)
-            .saturating_add(self.runs.len().saturating_mul(8))
-            .saturating_add(self.xor_bytes.len())
-    }
-
-    #[must_use]
-    pub const fn target_id(&self) -> ChunkId {
-        self.target_id
     }
 }
 
@@ -269,14 +233,6 @@ impl PreparedDependentRecord {
             Self::SparseXor(record) => record.logical_length,
         }
     }
-
-    #[must_use]
-    pub fn encoded_payload_bytes(&self) -> usize {
-        match self {
-            Self::ZstdPrefix(record) => record.encoded_payload_bytes(),
-            Self::SparseXor(record) => record.encoded_payload_bytes(),
-        }
-    }
 }
 
 impl From<PreparedZstdPrefixRecord> for PreparedDependentRecord {
@@ -344,11 +300,6 @@ impl ZstdPrefixRecord {
     /// # Errors
     ///
     /// Returns a length, allocation, arithmetic, or Zstd error.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if Zstd reports writing beyond the destination supplied to
-    /// it, an internal codec-contract violation.
     pub fn encode(base: &[u8], target: &[u8]) -> Result<Vec<u8>, FormatError> {
         validate_logical_chunk_length(base.len())?;
         validate_logical_chunk_length(target.len())?;
@@ -357,7 +308,6 @@ impl ZstdPrefixRecord {
         frame
             .try_reserve_exact(zstd::zstd_safe::compress_bound(target.len()))
             .map_err(|_| FormatError::ArithmeticOverflow)?;
-        frame.resize(zstd::zstd_safe::compress_bound(target.len()), 0);
         let mut context = zstd::zstd_safe::CCtx::try_create().ok_or(FormatError::ZstdFailure)?;
         context
             .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(
@@ -368,21 +318,11 @@ impl ZstdPrefixRecord {
             .set_parameter(zstd::zstd_safe::CParameter::NbWorkers(0))
             .map_err(|_| FormatError::ZstdFailure)?;
         context
-            .set_pledged_src_size(Some(
-                u64::try_from(target.len()).map_err(|_| FormatError::ArithmeticOverflow)?,
-            ))
-            .map_err(|_| FormatError::ZstdFailure)?;
-        context
             .ref_prefix(base)
             .map_err(|_| FormatError::ZstdFailure)?;
-        let written = context
-            .compress2(frame.as_mut_slice(), target)
+        context
+            .compress2(&mut frame, target)
             .map_err(|_| FormatError::ZstdFailure)?;
-        assert!(
-            written <= frame.len(),
-            "ASSERT: Zstd Prefix cannot report bytes beyond its destination"
-        );
-        frame.truncate(written);
         if frame.is_empty() {
             return Err(FormatError::ZstdFailure);
         }
@@ -435,26 +375,6 @@ impl ZstdPrefixRecord {
             return Err(FormatError::ZstdPrefixBaseMismatch);
         }
         Self::decode_after_base_verification(bytes, base)
-    }
-
-    /// Decodes one target using a Base whose length and BLAKE3 identity were
-    /// already established by the independent record verifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Base pairing, record, Zstd, decoded-length, or target-integrity
-    /// error. The target identity is always recomputed.
-    pub fn decode_with_verified_base(
-        bytes: &[u8],
-        base: &VerifiedChunkPayload,
-    ) -> Result<RawRecord, FormatError> {
-        let dependency = Self::dependency(bytes)?;
-        if usize::try_from(dependency.logical_length) != Ok(base.len())
-            || dependency.chunk_id != base.chunk_id()
-        {
-            return Err(FormatError::ZstdPrefixBaseMismatch);
-        }
-        Self::decode_after_base_verification(bytes, base.as_slice())
     }
 
     fn decode_after_base_verification(bytes: &[u8], base: &[u8]) -> Result<RawRecord, FormatError> {
@@ -776,24 +696,6 @@ impl SparseXorRecord {
         Self::decode_after_base_verification(bytes, base)
     }
 
-    /// Reconstructs a codec-4 target while reusing verified Base identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns a record, Base, bounds, or target-integrity error.
-    pub fn decode_with_verified_base(
-        bytes: &[u8],
-        base: &VerifiedChunkPayload,
-    ) -> Result<RawRecord, FormatError> {
-        let dependency = Self::dependency(bytes)?;
-        if usize::try_from(dependency.logical_length) != Ok(base.len())
-            || dependency.chunk_id != base.chunk_id()
-        {
-            return Err(FormatError::DependentBaseMismatch);
-        }
-        Self::decode_after_base_verification(bytes, base.as_slice())
-    }
-
     fn decode_after_base_verification(bytes: &[u8], base: &[u8]) -> Result<RawRecord, FormatError> {
         let logical_length =
             usize::try_from(get_u32(bytes, 36)).map_err(|_| FormatError::ArithmeticOverflow)?;
@@ -933,24 +835,6 @@ impl DependentRecord {
         match record_codec(bytes)? {
             ZSTD_PREFIX_CODEC | ZSTD_PREFIX_FLEX_CODEC => ZstdPrefixRecord::decode(bytes, base),
             SPARSE_XOR_CODEC => SparseXorRecord::decode(bytes, base),
-            _ => Err(FormatError::InvalidDependentRecord),
-        }
-    }
-
-    /// Reconstructs any known dependent codec using verified Base identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns a record, Base, codec, bounds, or target-integrity error.
-    pub fn decode_with_verified_base(
-        bytes: &[u8],
-        base: &VerifiedChunkPayload,
-    ) -> Result<RawRecord, FormatError> {
-        match record_codec(bytes)? {
-            ZSTD_PREFIX_CODEC | ZSTD_PREFIX_FLEX_CODEC => {
-                ZstdPrefixRecord::decode_with_verified_base(bytes, base)
-            }
-            SPARSE_XOR_CODEC => SparseXorRecord::decode_with_verified_base(bytes, base),
             _ => Err(FormatError::InvalidDependentRecord),
         }
     }
@@ -1192,7 +1076,9 @@ pub(super) fn validate_sparse_xor_record(bytes: &[u8]) -> Result<(), FormatError
         return Err(FormatError::InvalidSparseXorRecord);
     }
     let runs = bytes[RAW_PAYLOAD_OFFSET..xor_offset]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|entry| SparseXorRun::new(get_u32(entry, 0), get_u32(entry, 4)));
     validate_sparse_xor_runs(logical_length, runs, &bytes[xor_offset..payload_end])
 }
@@ -1208,11 +1094,21 @@ mod tests {
         let encoded = ZstdPrefixRecord::encode(&base, &target).unwrap();
         let verified = VerifiedChunkPayload::from_owned(ChunkId::of(&base), base.clone());
         assert_eq!(
-            ZstdPrefixRecord::decode_with_verified_base(&encoded, &verified)
+            ValidatedDependentRecord::new(&encoded)
+                .unwrap()
+                .decode_with_verified_base(&verified)
                 .unwrap()
                 .payload(),
             target
         );
+        let other = vec![27; base.len()];
+        let wrong_base = VerifiedChunkPayload::from_owned(ChunkId::of(&other), other);
+        assert!(matches!(
+            ValidatedDependentRecord::new(&encoded)
+                .unwrap()
+                .decode_with_verified_base(&wrong_base),
+            Err(FormatError::ZstdPrefixBaseMismatch)
+        ));
         for declared_length in [65535, 65537] {
             let mut corrupt = encoded.clone();
             put_u32(&mut corrupt, 36, declared_length);
@@ -1222,7 +1118,7 @@ mod tests {
         }
         let mut corrupt = encoded;
         corrupt[RECORD_HEADER_BYTES + CHUNK_TABLE_ENTRY_BYTES] ^= 3;
-        assert!(ZstdPrefixRecord::decode_with_verified_base(&corrupt, &verified).is_err());
+        assert!(ValidatedDependentRecord::new(&corrupt).is_err());
     }
 
     #[test]

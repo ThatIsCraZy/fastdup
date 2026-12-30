@@ -96,12 +96,10 @@ impl<C: StorageIo, X: StorageIo> RequiredChunkVerifier for IndexedRequiredChunkV
                 &lookup,
                 *chunk_id,
                 index_length,
-                self.read_cache.as_deref(),
-                if self.read_cache.is_some() {
-                    crate::ReadIntent::Scan
-                } else {
-                    crate::ReadIntentScope::current()
-                },
+                self.read_cache.as_deref().map_or(
+                    crate::CandidateRead::AfterMiss(None),
+                    crate::CandidateRead::VerifyLocation,
+                ),
             );
             let Some((entry, read)) = verified else {
                 missing.insert(*chunk_id, *logical_length);

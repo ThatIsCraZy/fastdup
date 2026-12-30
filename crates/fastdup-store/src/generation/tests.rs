@@ -39,6 +39,117 @@ fn metadata_publication_bundles_heads_and_body_into_one_write() {
 }
 
 #[test]
+fn demand_reuses_manifest_but_independent_tail_read_revalidates_its_path() {
+    use fastdup_format::ManifestInnerNode;
+    const FILE_INODE: u64 = 2;
+    const ROOT_INODE: u64 = 1;
+    const RESERVATION_END: u64 = 1_024;
+    const WINDOW_BYTES: u64 = 64 * 1_024 * 1_024;
+    let policy = PolicySetId::new([0xD1; 32]).expect("policy identity is nonzero");
+    let root = std::env::temp_dir().join(format!("manifest-tail-{}", std::process::id()));
+    let mut metadata = crate::FsStorageIo::open(root.join("meta")).unwrap();
+    let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
+    metadata.metadata_reads = Some(Arc::clone(&counters));
+    let reads = || {
+        counters
+            .rows()
+            .iter()
+            .map(|row| row.operations)
+            .sum::<u64>()
+    };
+    let containers =
+        crate::ContainerRepository::new(crate::FsStorageIo::open(root.join("data")).unwrap());
+    let mut repository = GenerationRepository::new(metadata.clone(), policy);
+    // Only the decoded Manifest may satisfy the subsequent demand read.
+    // The global governor may legitimately reject every admission.
+    repository.manifest_cache =
+        Arc::new(crate::manifest_cache::ManifestNodeCache::limited(8 << 20));
+    repository.metadata_cache = Arc::new(
+        crate::metadata_object_cache::MetadataObjectCache::limited(0),
+    );
+    repository
+        .commit_namespace(
+            &NamespaceRoot::new(RESERVATION_END, FILE_INODE, 0, Vec::new(), Vec::new())
+                .expect("initial reservation root is valid"),
+        )
+        .expect("reserve inode IDs before visibility");
+
+    let extent_count = 1_025_u64;
+    let logical_size = WINDOW_BYTES
+        .checked_mul(extent_count)
+        .expect("worked logical size fits u64");
+    let extents = (0..extent_count)
+        .map(|ordinal| ManifestExtent::Fill {
+            logical_length: WINDOW_BYTES,
+            value: u8::try_from(ordinal % 251).expect("worked fill value fits u8"),
+        })
+        .collect();
+    let manifest = ManifestLeaf::new(logical_size, extents).expect("large sparse recipe is valid");
+    let manifest_root = repository
+        .publish_manifest(&manifest)
+        .expect("publish a multi-level Manifest tree");
+    let namespace_root = NamespaceRoot::new(
+        RESERVATION_END,
+        FILE_INODE + 1,
+        1,
+        vec![
+            DurableInode::new(FILE_INODE, 0o600, 0, 0, 1, 1, logical_size, manifest_root)
+                .expect("durable inode is valid"),
+        ],
+        vec![
+            NamespaceEntry::new(ROOT_INODE, FILE_INODE, b"huge".to_vec())
+                .expect("directory entry is valid"),
+        ],
+    )
+    .expect("namespace root is valid");
+    let committed = repository
+        .commit_namespace_with_verified_files(&namespace_root, &containers)
+        .expect("commit and verify the complete tree");
+    let (_, mut files) = committed.into_parts();
+    let file = files.remove(0).into_file();
+
+    // A verified publication may skip speculative warming. Demand the tail
+    // explicitly before corrupting its backing bytes.
+    assert_eq!(
+        file.read_at(logical_size - 1, 1).unwrap(),
+        vec![u8::try_from((extent_count - 1) % 251).unwrap()]
+    );
+    let mut tail_leaf = manifest_root;
+    while let Ok(inner) =
+        ManifestInnerNode::decode(&metadata.read(&metadata_name(tail_leaf)).unwrap())
+    {
+        tail_leaf = inner.children().last().unwrap().child();
+    }
+    let tail_name = metadata_name(tail_leaf);
+    let mut tail_bytes = metadata.read(&tail_name).expect("tail leaf exists");
+    tail_bytes[4_096 + 24] ^= 1;
+    metadata
+        .write_at(&tail_name, 4_096 + 24, &tail_bytes[4_096 + 24..4_096 + 25])
+        .expect("inject tail leaf corruption");
+
+    let baseline = reads();
+    let cached = file
+        .read_at(logical_size - 1, 1)
+        .expect("demand may reuse the verified Manifest");
+    assert_eq!(
+        cached,
+        vec![u8::try_from((extent_count - 1) % 251).unwrap()]
+    );
+    assert_eq!(reads(), baseline, "a warm tail needs no storage read");
+    let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
+    assert!(
+        file.read_at(logical_size - 1, 1).is_err(),
+        "independent verification must reread a warm Manifest path"
+    );
+    let metadata_operations = reads() - baseline;
+    assert!(
+        (1..=8).contains(&metadata_operations),
+        "one tail read must remain depth-bounded, observed {metadata_operations} metadata operations"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn metadata_graph_reads_share_owned_bytes_across_read_paths() {
     let root = std::env::temp_dir().join(format!("metadata-owned-{}", std::process::id()));
     let mut storage = crate::FsStorageIo::open(&root).unwrap();

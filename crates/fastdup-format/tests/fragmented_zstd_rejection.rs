@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 #[test]
 fn incompressible_fragmented_regions_fall_back_to_raw_across_chunk_boundaries() {
     let mut state = 0x8f31_a7c5_19d2_4e6b_u64;
-    let bytes = (0..524288)
+    let bytes = (0..524_288)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -14,8 +14,8 @@ fn incompressible_fragmented_regions_fall_back_to_raw_across_chunk_boundaries() 
             state.to_le_bytes()[0]
         })
         .collect::<Vec<_>>();
-    for chunk_size in [4096, 8192, 16384, 32768, 65536, 131072, 196608, 262144] {
-        for length in [131072, 262144, 264957, 393216, 524288] {
+    for chunk_size in [4096, 8192, 16384, 32768, 65536, 131_072, 196_608, 262_144] {
+        for length in [131_072, 262_144, 264_957, 393_216, 524_288] {
             let chunks = bytes[..length]
                 .chunks(chunk_size)
                 .map(|chunk| PrehashedChunk::new(ChunkId::of(chunk), chunk))
@@ -40,7 +40,7 @@ fn incompressible_fragmented_regions_fall_back_to_raw_across_chunk_boundaries() 
         }
     }
     // An abandoned bounded stream must not poison the next frame on this worker.
-    let compressible = vec![b'A'; 264957];
+    let compressible = vec![b'A'; 264_957];
     let chunks = compressible
         .chunks(8192)
         .map(|chunk| PrehashedChunk::new(ChunkId::of(chunk), chunk))

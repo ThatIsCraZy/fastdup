@@ -12,6 +12,18 @@ use fastdup_format::{ManifestExtent, ManifestLayout, ManifestLeaf, MetadataObjec
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+impl PublishedManifestProof {
+    fn into_successor(self, predecessor: SuccessorPredecessor) -> ManifestSuccessorProof {
+        ManifestSuccessorProof {
+            predecessor,
+            summary: self.summary,
+            introduced_chunks: self.introduced_chunks,
+            introduced_metadata: self.introduced_metadata,
+            metadata_root_pin: self.metadata_root_pin,
+        }
+    }
+}
+
 impl<I: StorageIo> GenerationRepository<I> {
     /// Publishes one verified immutable Manifest metadata object.
     ///
@@ -52,25 +64,9 @@ impl<I: StorageIo> GenerationRepository<I> {
         predecessor: SuccessorPredecessor,
         manifest: &ManifestLeaf,
     ) -> Result<ManifestSuccessorProof, GenerationError> {
-        self.publish_manifest_successor_with_sync(predecessor, manifest, true)
-    }
-
-    /// Stages one complete Manifest successor without a directory sync.
-    ///
-    /// The caller must publish a Namespace Root through this repository before
-    /// WAL visibility. That publication supplies the shared metadata-directory
-    /// durability barrier for every staged object in the generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same format, allocation, identity, or publication errors as
-    /// [`Self::publish_manifest_successor`].
-    pub fn stage_manifest_successor(
-        &self,
-        predecessor: SuccessorPredecessor,
-        manifest: &ManifestLeaf,
-    ) -> Result<ManifestSuccessorProof, GenerationError> {
-        self.publish_manifest_successor_with_sync(predecessor, manifest, false)
+        let published =
+            self.publish_complete_manifest(manifest.file_length(), manifest.extents(), true)?;
+        Ok(published.into_successor(predecessor))
     }
 
     /// Stages a complete logical layout as bounded physical Manifest leaves.
@@ -85,30 +81,7 @@ impl<I: StorageIo> GenerationRepository<I> {
     ) -> Result<ManifestSuccessorProof, GenerationError> {
         let published =
             self.publish_complete_manifest(layout.file_length(), layout.extents(), false)?;
-        Ok(ManifestSuccessorProof {
-            predecessor,
-            summary: published.summary,
-            introduced_chunks: published.introduced_chunks,
-            introduced_metadata: published.introduced_metadata,
-            metadata_root_pin: published.metadata_root_pin,
-        })
-    }
-
-    fn publish_manifest_successor_with_sync(
-        &self,
-        predecessor: SuccessorPredecessor,
-        manifest: &ManifestLeaf,
-        sync_root: bool,
-    ) -> Result<ManifestSuccessorProof, GenerationError> {
-        let published =
-            self.publish_complete_manifest(manifest.file_length(), manifest.extents(), sync_root)?;
-        Ok(ManifestSuccessorProof {
-            predecessor,
-            summary: published.summary,
-            introduced_chunks: published.introduced_chunks,
-            introduced_metadata: published.introduced_metadata,
-            metadata_root_pin: published.metadata_root_pin,
-        })
+        Ok(published.into_successor(predecessor))
     }
 
     fn publish_complete_manifest(

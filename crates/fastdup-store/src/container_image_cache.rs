@@ -40,12 +40,20 @@ impl ContainerImageCache {
         self.cache.get(image_key(container_id))
     }
 
+    pub(crate) fn may_fit(&self, bytes: u64) -> bool {
+        !read_intent::bypass_admission()
+            && self.cache.has_headroom(bytes + size_of::<Vec<u8>>() as u64)
+    }
+
     /// Offers one image that the caller proved belongs to the published ID.
     /// Admission may decline under Scan/Independent intent or memory pressure.
     pub(crate) fn admit_validated(&self, container_id: ContainerId, encoded: Vec<u8>) {
         if read_intent::bypass_admission() {
             return;
         }
+        // Underfilled images are speculative. They must not evict demand
+        // pages or decoded Bases merely because a write completed.
+        let _warming = ReadIntentScope::enter(ReadIntent::Scan);
         let charge = (encoded.capacity() + size_of::<Vec<u8>>()) as u64;
         let length = encoded.len() as u64;
         self.cache

@@ -1,7 +1,7 @@
 use super::*;
 
-fn counted(label: &str) -> ExactIndexRunRepository<ReuseFaultStorage> {
-    let initial = reuse_repository(label);
+fn counted(root: &std::path::Path) -> ExactIndexRunRepository<ReuseFaultStorage> {
+    let initial = reuse_repository(root);
     ExactIndexRunRepository::new(ReuseFaultStorage {
         inner: initial.storage,
         fault: Arc::new(AtomicUsize::new(0)),
@@ -11,7 +11,8 @@ fn counted(label: &str) -> ExactIndexRunRepository<ReuseFaultStorage> {
 
 #[test]
 fn allocator_skips_orphans_and_observes_standalone_compaction_across_clones() {
-    let repository = counted("allocator");
+    let root = test_root("allocator");
+    let repository = counted(root.path());
     let profile = ExactIndexProfileId::new([101; 32]).unwrap();
     let other_profile = ExactIndexProfileId::new([102; 32]).unwrap();
     let mut inputs = Vec::new();
@@ -81,7 +82,8 @@ fn allocator_skips_orphans_and_observes_standalone_compaction_across_clones() {
 #[test]
 fn allocator_does_not_reuse_failed_run_reservations() {
     for mode in [3, 4] {
-        let repository = counted(&format!("allocator-failure-{mode}"));
+        let root = test_root(&format!("allocator-failure-{mode}"));
+        let repository = counted(root.path());
         let profile = ExactIndexProfileId::new([103; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])
@@ -120,12 +122,12 @@ fn allocator_does_not_reuse_failed_run_reservations() {
             Some(3)
         );
         assert_eq!(repository.storage.scans.load(AtomicOrdering::Relaxed), 1);
-        assert!(
+        assert_eq!(
             current
                 .lookup_transitions(reuse_fixture(2).chunk_id(), 32)
                 .unwrap()
-                .candidates()
-                .is_empty()
+                .candidates(),
+            []
         );
         assert_eq!(
             repository.audit_activation_log().unwrap(),
@@ -136,7 +138,8 @@ fn allocator_does_not_reuse_failed_run_reservations() {
 
 #[test]
 fn allocator_exhaustion_does_not_overwrite_a_run_or_advance_activation() {
-    let repository = counted("allocator-exhaustion");
+    let root = test_root("allocator-exhaustion");
+    let repository = counted(root.path());
     let profile = ExactIndexProfileId::new([104; 32]).unwrap();
     repository
         .publish(&ExactIndexRun::new(profile, u64::MAX, vec![reuse_fixture(1)]).unwrap())

@@ -24,13 +24,12 @@ pub const MAX_MANIFEST_READ_BYTES: u32 = 1_024 * 1_024;
 // extent map ahead of the read position. The window doubles while a
 // stream stays sequential and resets on the first seek.
 const PREFETCH_MIN_WINDOW_BYTES: u64 = 256 * 1_024;
-const PREFETCH_MAX_WINDOW_BYTES: u64 = 4 * 1_024 * 1_024;
+const PREFETCH_MAX_WINDOW_BYTES: u64 = MAX_MANIFEST_READ_BYTES as u64;
 
 #[derive(Debug, Default)]
 struct SequentialPrefetch {
     next_offset: Option<u64>,
     window_bytes: u64,
-    prefetched_chunks: u64,
 }
 
 /// A verified immutable file recipe backed by durable RAW/Zstd containers.
@@ -708,9 +707,46 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
         Ok(payload)
     }
 
+    /// Only fully consumed, ordinary DATA extents are stream candidates.
+    /// A boundary Chunk, slice, sibling or dependent Base may be needed on
+    /// the very next read even if it has no prior demand history.
+    fn streamed_chunks(
+        &self,
+        offset: u64,
+        read_end: u64,
+        extents: &[ManifestRangeExtent],
+    ) -> hashbrown::HashSet<(ChunkId, u64)> {
+        let mut streamed = hashbrown::HashSet::new();
+        if read_end - offset < PREFETCH_MIN_WINDOW_BYTES
+            || crate::read_intent::bypass_admission()
+            || self
+                .prefetch
+                .lock()
+                .expect("ASSERT: manifest prefetch state poisoned")
+                .next_offset
+                != Some(offset)
+            || streamed.try_reserve(extents.len()).is_err()
+        {
+            return streamed;
+        }
+        for located in extents {
+            if let ManifestExtent::Data {
+                chunk_id,
+                logical_length,
+            } = *located.extent()
+                && located.logical_offset() >= offset
+                && located.logical_offset().saturating_add(logical_length) <= read_end
+            {
+                streamed.insert((chunk_id, logical_length));
+            }
+        }
+        streamed
+    }
+
     fn read_cached_many<F>(
         &self,
         requests: &[(ChunkId, u64)],
+        streamed_chunks: impl FnOnce() -> hashbrown::HashSet<(ChunkId, u64)>,
         read_verified: F,
     ) -> Result<Vec<VerifiedChunkPayload>, StoreError>
     where
@@ -747,8 +783,17 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
                 missing.len(),
                 "ASSERT: a verified Read Plan returns one payload per request"
             );
+            let streamed = streamed_chunks();
             for group in admission_groups {
-                cache.admit_decoded_group(group);
+                if !streamed.is_empty()
+                    && group
+                        .iter()
+                        .all(|p| streamed.contains(&(p.chunk_id(), p.len() as u64)))
+                {
+                    cache.admit_streamed_group(group);
+                } else {
+                    cache.admit_decoded_group(group);
+                }
             }
             for ((ordinal, (_chunk_id, _logical_length)), payload) in
                 missing_ordinals.into_iter().zip(missing).zip(payloads)
@@ -785,7 +830,11 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
                 .expect("ASSERT: manifest prefetch state poisoned");
             let sequential = state.next_offset == Some(offset);
             state.next_offset = Some(read_end);
-            if !sequential {
+            // This read-ahead runs synchronously. A demand batch at least as
+            // large as the initial window already amortizes the storage work.
+            // Fetching the next batch here would compress verified bytes just
+            // to decompress them in the following request.
+            if !sequential || read_end - offset >= PREFETCH_MIN_WINDOW_BYTES {
                 state.window_bytes = PREFETCH_MIN_WINDOW_BYTES;
                 return;
             }
@@ -796,9 +845,7 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
         if read_end >= self.logical_size() {
             return;
         }
-        let length = window
-            .min(self.logical_size() - read_end)
-            .min(u64::from(MAX_MANIFEST_READ_BYTES));
+        let length = window.min(self.logical_size() - read_end);
         let Ok(extents) = self.recipe.read_range(read_end, length) else {
             return;
         };
@@ -821,26 +868,17 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
             }
             requests.push(request);
         }
-        if requests.is_empty() {
-            return;
+        // The presence probes already filtered this batch. Do not account a
+        // speculative read as demand or decode races with another reader.
+        // Admission itself handles duplicate identities under its lock.
+        if !requests.is_empty()
+            && let Ok(read) = read_chunks(&requests)
+        {
+            let (_, groups) = read.into_parts();
+            for group in groups {
+                cache.admit_decoded_group(group);
+            }
         }
-        let fetched = u64::try_from(requests.len()).unwrap_or(u64::MAX);
-        if self.read_cached_many(&requests, read_chunks).is_ok() {
-            let mut state = self
-                .prefetch
-                .lock()
-                .expect("ASSERT: manifest prefetch state poisoned");
-            state.prefetched_chunks = state.prefetched_chunks.saturating_add(fetched);
-        }
-    }
-
-    /// Chunks admitted by sequential prefetching on this file reader.
-    #[allow(dead_code, reason = "telemetry surface for prefetch effectiveness")]
-    pub(crate) fn prefetched_chunks(&self) -> u64 {
-        self.prefetch
-            .lock()
-            .expect("ASSERT: manifest prefetch state poisoned")
-            .prefetched_chunks
     }
 
     fn read_at_using<F, G>(
@@ -902,7 +940,11 @@ impl<I: StorageIo> VerifiedManifestFile<I> {
                 ManifestExtent::Hole { .. } | ManifestExtent::Fill { .. } => {}
             }
         }
-        let payloads = self.read_cached_many(&requests, |missing| read_chunks(missing))?;
+        let payloads = self.read_cached_many(
+            &requests,
+            || self.streamed_chunks(offset, read_end, &extents),
+            &mut read_chunks,
+        )?;
         let mut payloads = payloads.into_iter();
         let output =
             assemble_manifest_read(offset, read_end, &extents, |chunk_id, logical_length| {
@@ -1210,19 +1252,9 @@ fn read_tree_metadata<I: StorageIo>(
 ) -> Result<Vec<u8>, ManifestTreeError> {
     let _read_reason = crate::MetadataReadScope::enter(crate::MetadataReadReason::Manifest);
     let name = metadata_name(object_id);
-    let length = storage.object_len(&name)?;
-    if length
-        > u64::try_from(MAX_METADATA_OBJECT_BYTES).expect("ASSERT: metadata object bound fits u64")
-    {
-        return Err(ManifestTreeError::IdentityMismatch(object_id));
-    }
-    let bytes = storage.read(&name)?;
-    // The cache admission path verifies the content identity, CRC and node
-    // structure once before retaining the decoded immutable value.
-    if u64::try_from(bytes.len()) != Ok(length) {
-        return Err(ManifestTreeError::IdentityMismatch(object_id));
-    }
-    Ok(bytes)
+    storage
+        .read_bounded(&name, MAX_METADATA_OBJECT_BYTES as u64)?
+        .ok_or(ManifestTreeError::IdentityMismatch(object_id))
 }
 
 fn metadata_name(object_id: MetadataObjectId) -> String {

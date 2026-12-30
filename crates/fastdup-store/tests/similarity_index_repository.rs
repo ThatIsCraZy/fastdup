@@ -1,7 +1,9 @@
+mod common;
+
+use common::test_root;
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use fastdup_format::{ChunkId, SimilarityIndexEntry, SimilarityIndexRun};
 use fastdup_store::{
@@ -144,7 +146,7 @@ fn offline_audit_rejects_corrupt_snapshot_page() {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(root.join(name))
+        .open(root.path().join(name))
         .expect("open published Similarity run for fault injection");
     let offset = u64::try_from(8192 + 4_096 + 96 + 50).expect("fixture offset fits u64");
     let mut byte = [0_u8; 1];
@@ -183,7 +185,7 @@ fn offline_audit_rejects_corrupt_bucket_page() {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(root.join(name))
+        .open(root.path().join(name))
         .expect("open Similarity run for bucket fault injection");
     let offset = u64::try_from(8192 + 2 * 4_096 + 80).expect("fixture offset fits u64");
     let mut byte = [0_u8; 1];
@@ -296,8 +298,8 @@ fn one_generation_cannot_be_reused_for_different_snapshot_bytes() {
 
 #[test]
 fn direct_preproduction_run_blocks_current_publication_before_mutation() {
-    let storage =
-        FsStorageIo::open(test_root("reject-direct-run")).expect("open Similarity repository root");
+    let root = test_root("reject-direct-run");
+    let storage = FsStorageIo::open(&root).expect("open Similarity repository root");
     let unsupported = "similarity.0001.0001.0000000000000001.fds";
     storage
         .create_new(unsupported)
@@ -501,7 +503,7 @@ fn family_recovery_and_scrub_reject_manifest_corruption() {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(root.join(family_name))
+        .open(root.path().join(family_name))
         .expect("open family manifest for fault injection");
     let offset = 8192 + 4_096_u64 + 40;
     let mut byte = [0_u8; 1];
@@ -524,7 +526,9 @@ fn family_recovery_and_scrub_reject_manifest_corruption() {
 #[test]
 fn partition_family_recovers_as_one_generation_and_requires_every_partition() {
     let root = test_root("partition-family");
-    let storage = FsStorageIo::open(&root).expect("open partition-family repository root");
+    let storage = FsStorageIo::open(&root)
+        .expect("open partition-family repository root")
+        .with_metadata_read_telemetry();
     let entries = (0_u64..65_600)
         .rev()
         .map(|ordinal| {
@@ -543,7 +547,21 @@ fn partition_family_recovers_as_one_generation_and_requires_every_partition() {
             .expect("construct partition-family fixture entry")
         })
         .collect::<Vec<_>>();
-    let repository = SimilarityIndexRepository::new(storage.clone());
+    // The full-size partition exceeds the decoded audit buffer. Even with
+    // no reusable pages, checking its 262,144 references must stay linear
+    // in the number of I/O spans, independent of host memory pressure.
+    let repository = SimilarityIndexRepository::new_with_memory_snapshot(
+        storage.clone(),
+        MemoryPressureSnapshot::new(1 << 30, 0, 0),
+    );
+    let audit_reads = || {
+        fastdup_store::metadata_read_status()
+            .rows
+            .iter()
+            .filter(|row| row.object == "similarityIndex" && row.reason == "indexAudit")
+            .map(|row| row.operations)
+            .sum::<u64>()
+    };
     let family = repository
         .publish_entries(50, entries)
         .expect("publish multi-part Similarity family");
@@ -556,6 +574,7 @@ fn partition_family_recovers_as_one_generation_and_requires_every_partition() {
             .windows(2)
             .all(|pair| { pair[0].maximum_bucket_key() < pair[1].minimum_bucket_key() })
     );
+    let before = audit_reads();
     let recovered = repository
         .recover_latest()
         .expect("recover complete partition family")
@@ -566,11 +585,25 @@ fn partition_family_recovers_as_one_generation_and_requires_every_partition() {
         recovered.status().read_mode(),
         SimilarityIndexReadMode::DirectLease
     );
+    let recovery_reads = audit_reads() - before;
+    let before = audit_reads();
     let audit = repository
         .audit_latest()
         .expect("audit complete partition family")
         .expect("partition family is selected");
     assert_eq!(audit.entries_verified(), 65_600);
+    let offline_reads = audit_reads() - before;
+    assert_eq!(repository.page_cache_status().resident_pages(), 0);
+    // 2,625 Entry and 1,572 Bucket pages span about 67 reads of 64
+    // pages. Recovery also walks Bucket pages after the hash passes.
+    assert!(
+        (1..=128).contains(&recovery_reads),
+        "recovery took {recovery_reads} reads"
+    );
+    assert!(
+        (1..=96).contains(&offline_reads),
+        "offline audit took {offline_reads} reads"
+    );
     drop(recovered);
 
     let second_partition = storage
@@ -679,20 +712,6 @@ fn snapshot(generation: u64, chunks: &[&[u8]]) -> SimilarityIndexRun {
         entries,
     )
     .expect("construct complete Similarity snapshot")
-}
-
-fn test_root(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("test clock is after the Unix epoch")
-        .as_nanos();
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!(
-            "similarity-index-{name}-{}-{nonce}",
-            std::process::id()
-        ))
 }
 
 fn fixture_bytes(length: usize, seed: u64) -> Vec<u8> {

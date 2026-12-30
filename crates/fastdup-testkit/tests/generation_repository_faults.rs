@@ -300,7 +300,10 @@ fn every_generation_two_failpoint_recovers_only_the_previous_or_complete_next_ro
         Some(&StorageOperation::SyncFile),
         "the Commit WAL sync must be the final fallible storage operation"
     );
-    assert!(!generation_two_operations.is_empty());
+    assert_ne!(
+        generation_two_operations,
+        [] as [fastdup_testkit::StorageOperation; 0]
+    );
 
     for relative_position in 0..generation_two_operations.len() {
         let storage = MemoryStorageIo::new();
@@ -788,7 +791,7 @@ fn missing_data_location_prevents_commit_and_corrupt_newest_data_falls_back() {
         .write_at(
             &container_name,
             fault_offset as u64,
-            &bytes[fault_offset..fault_offset + 1],
+            &bytes[fault_offset..=fault_offset],
         )
         .expect("inject DATA corruption");
     storage

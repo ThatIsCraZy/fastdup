@@ -14,8 +14,8 @@ use fastdup_format::{
     RECOVERY_CHECKPOINT_TABLE_RECORD_BYTES, RecoveryCheckpointBody, RecoveryCheckpointChain,
     RecoveryCheckpointDescriptor, RecoveryCheckpointFormatError, RecoveryCheckpointHeadRecord,
     RecoveryCheckpointLink, RecoveryCheckpointObjectFacts, RecoveryCheckpointObjectKind,
-    RecoveryCheckpointTableRecord, decode_namespace_object_references,
-    decode_recovery_checkpoint_table, metadata_object_kind, recovery_checkpoint_padded_length,
+    RecoveryCheckpointTableRecord, VerifiedMetadataObject, decode_recovery_checkpoint_table,
+    recovery_checkpoint_padded_length,
 };
 
 use crate::generation::{
@@ -363,18 +363,6 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
             for (index, file) in chain.files.iter().enumerate() {
                 if audited.insert(file.descriptor.link()) {
                     self.audit_file(&chain, index, false)?;
-                    summary.metadata_object_count = summary
-                        .metadata_object_count
-                        .checked_add(file.descriptor.object_count())
-                        .ok_or(RecoveryCheckpointError::ArithmeticOverflow)?;
-                    summary.metadata_payload_bytes = summary
-                        .metadata_payload_bytes
-                        .checked_add(file.payload_bytes)
-                        .ok_or(RecoveryCheckpointError::ArithmeticOverflow)?;
-                    summary.file_bytes = summary
-                        .file_bytes
-                        .checked_add(file.descriptor.file_length())
-                        .ok_or(RecoveryCheckpointError::ArithmeticOverflow)?;
                 }
             }
             let (_, required) = self.verify_candidate_graph(&chain)?;
@@ -448,7 +436,7 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
     ) -> Result<Option<CheckpointWriterState>, RecoveryCheckpointError> {
         let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
         self.ensure_head_slots()?;
-        let Some(newest) = self.head_candidates(false)?.first().copied() else {
+        let Some((_, newest)) = self.head_candidates(false)?.first().copied() else {
             return Ok(None);
         };
         let chain = match self.load_chain(newest.tip()) {
@@ -523,7 +511,7 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
             if let Some(link) = self
                 .head_candidates(false)?
                 .into_iter()
-                .map(RecoveryCheckpointHeadRecord::tip)
+                .map(|(_, head)| head.tip())
                 .find(|link| link.generation() == record.generation())
             {
                 // A selected file of this generation must audit completely.
@@ -548,14 +536,8 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
         };
 
         let temporary_name = format!(".{published_name}.building");
-        match self.storage.create_new(&temporary_name) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        self.storage.set_len_unpublished(&temporary_name, 0)?;
         let encoded_record = record.encode();
-        let mut output = ImmutableWriteBuffer::new_unpublished()?;
+        let mut output = ImmutableWriteBuffer::new()?;
         output.append(
             &self.storage,
             &temporary_name,
@@ -646,13 +628,8 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
             previous_chain,
         )?;
         output.append(&self.storage, &temporary_name, &descriptor.encode_footer())?;
-        output.finish(&self.storage, &temporary_name)?;
-        // The body hash is now known. Patch only the fixed header; all other
-        // fields were batched across boundaries without partial-page appends.
-        self.storage
-            .write_unpublished_at(&temporary_name, 0, &descriptor.encode_header())?;
-        self.storage
-            .set_len_unpublished(&temporary_name, file_length)?;
+        output.patch_header(&self.storage, &temporary_name, &descriptor.encode_header())?;
+        output.finish(&self.storage, &temporary_name, file_length)?;
         // Every copied object is hash-bound to the pinned source graph above;
         // table, lengths, checksums and hashes come from the emitted bytes.
         // Do not read the fresh file back as a substitute for durability.
@@ -732,7 +709,7 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
         state: &CheckpointWriterState,
     ) -> Result<(), RecoveryCheckpointError> {
         let mut retained = state.retained_names();
-        for head in self.head_candidates(false)? {
+        for (_, head) in self.head_candidates(false)? {
             if state.chain.contains_link(head.tip())
                 || retained.contains(&checkpoint_name(head.generation()))
             {
@@ -785,7 +762,7 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
         descriptor: &RecoveryCheckpointDescriptor,
     ) -> Result<(), RecoveryCheckpointError> {
         let old = self.head_candidates(false)?;
-        if let Some(current) = old.first()
+        if let Some((_, current)) = old.first()
             && current.generation() >= descriptor.generation()
         {
             return if current.tip() == descriptor.link() {
@@ -794,51 +771,26 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
                 Err(RecoveryCheckpointError::IdentityMismatch)
             };
         }
-        let selected_slot = old
-            .first()
-            .map(|record| self.head_slot(*record))
-            .transpose()?
-            .flatten();
-        let target_slot = selected_slot.map_or(0, |slot| 1 - slot);
-        let record = RecoveryCheckpointHeadRecord::new(descriptor.link(), old.first().copied())?;
-        let encoded = record.encode();
-        self.storage.set_len(HEAD_NAMES[target_slot], 0)?;
-        self.storage
-            .write_at(HEAD_NAMES[target_slot], 0, &encoded)?;
-        self.storage.set_len(
-            HEAD_NAMES[target_slot],
-            u64::try_from(encoded.len())
-                .map_err(|_| RecoveryCheckpointError::ArithmeticOverflow)?,
+        // The same scan that chose the active head also identifies its slot.
+        // Overwrite only the other slot. A valid slot is already exactly one
+        // block long, so it needs neither truncation nor a new length head.
+        let target_slot = old.first().map_or(0, |(slot, _)| 1 - slot);
+        let record = RecoveryCheckpointHeadRecord::new(
+            descriptor.link(),
+            old.first().map(|(_, head)| *head),
         )?;
-        let reread = self.storage.read(HEAD_NAMES[target_slot])?;
-        if reread != encoded || RecoveryCheckpointHeadRecord::decode(&reread)? != record {
+        let encoded = record.encode();
+        let name = HEAD_NAMES[target_slot];
+        self.storage.write_at(name, 0, &encoded)?;
+        if !old.iter().any(|(slot, _)| *slot == target_slot) {
+            self.storage
+                .set_len(name, RECOVERY_CHECKPOINT_HEAD_BYTES as u64)?;
+        }
+        if self.storage.read(name)? != encoded {
             return Err(RecoveryCheckpointError::IdentityMismatch);
         }
-        self.storage.sync_file(HEAD_NAMES[target_slot])?;
+        self.storage.sync_file(name)?;
         Ok(())
-    }
-
-    fn head_slot(
-        &self,
-        selected: RecoveryCheckpointHeadRecord,
-    ) -> Result<Option<usize>, RecoveryCheckpointError> {
-        for (slot, name) in HEAD_NAMES.into_iter().enumerate() {
-            let length = self.storage.object_len(name)?;
-            if length
-                != u64::try_from(RECOVERY_CHECKPOINT_HEAD_BYTES)
-                    .map_err(|_| RecoveryCheckpointError::ArithmeticOverflow)?
-            {
-                continue;
-            }
-            let bytes = self.storage.read(name)?;
-            let Ok(candidate) = RecoveryCheckpointHeadRecord::decode(&bytes) else {
-                continue;
-            };
-            if candidate == selected {
-                return Ok(Some(slot));
-            }
-        }
-        Ok(None)
     }
 
     /// Valid heads, newest first. With two heads the newer must link exactly
@@ -846,38 +798,33 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
     fn head_candidates(
         &self,
         strict: bool,
-    ) -> Result<Vec<RecoveryCheckpointHeadRecord>, RecoveryCheckpointError> {
+    ) -> Result<Vec<(usize, RecoveryCheckpointHeadRecord)>, RecoveryCheckpointError> {
         let mut valid = Vec::new();
         let mut invalid = false;
-        for name in HEAD_NAMES {
-            let length = match self.storage.object_len(name) {
-                Ok(length) => length,
+        for (slot, name) in HEAD_NAMES.into_iter().enumerate() {
+            let bytes = match self
+                .storage
+                .read_bounded(name, RECOVERY_CHECKPOINT_HEAD_BYTES as u64)
+            {
+                Ok(Some(bytes)) if bytes.is_empty() => continue,
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    invalid = true;
+                    continue;
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if length == 0 {
-                continue;
-            }
-            if length
-                != u64::try_from(RECOVERY_CHECKPOINT_HEAD_BYTES)
-                    .map_err(|_| RecoveryCheckpointError::ArithmeticOverflow)?
-            {
+            if let Ok(record) = RecoveryCheckpointHeadRecord::decode(&bytes) {
+                valid.push((slot, record));
+            } else {
                 invalid = true;
-                continue;
-            }
-            match self.storage.read(name).and_then(|bytes| {
-                RecoveryCheckpointHeadRecord::decode(&bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            }) {
-                Ok(record) => valid.push(record),
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => invalid = true,
-                Err(error) => return Err(error.into()),
             }
         }
-        valid.sort_unstable_by_key(|record| Reverse(record.generation()));
+        valid.sort_unstable_by_key(|(_, record)| Reverse(record.generation()));
         if valid.len() == 2 {
-            let newer = valid[0];
-            let older = valid[1];
+            let (_, newer) = valid[0];
+            let (_, older) = valid[1];
             if newer.previous_generation() != older.generation()
                 || newer.previous_record_hash() != older.record_hash()
             {
@@ -899,8 +846,8 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
         strict: bool,
     ) -> Result<Vec<RecoveryCheckpointLink>, RecoveryCheckpointError> {
         let heads = self.head_candidates(strict)?;
-        let mut links = heads.iter().map(|head| head.tip()).collect::<Vec<_>>();
-        if let Some(newest) = heads.first() {
+        let mut links = heads.iter().map(|(_, head)| head.tip()).collect::<Vec<_>>();
+        if let Some((_, newest)) = heads.first() {
             match self.discover_previous_chain(newest.tip()) {
                 Ok(Some(link)) if !links.contains(&link) => links.push(link),
                 Ok(_) => {}
@@ -1172,11 +1119,14 @@ impl<I: StorageIo> RecoveryCheckpointRepository<I> {
             );
             if padding.iter().any(|byte| *byte != 0)
                 || crc32c::crc32c(payload) != entry.payload_crc32c()
-                || MetadataObjectId::from_encoded(payload)? != entry.object_id()
             {
                 return Err(RecoveryCheckpointError::IdentityMismatch);
             }
-            let decoded = decode_checkpoint_object(payload)?;
+            let object = VerifiedMetadataObject::decode(payload)?;
+            if object.id() != entry.object_id() {
+                return Err(RecoveryCheckpointError::IdentityMismatch);
+            }
+            let decoded = decode_checkpoint_object(object)?;
             if decoded.facts != entry.facts() {
                 return Err(RecoveryCheckpointError::IdentityMismatch);
             }
@@ -1384,9 +1334,6 @@ pub struct RecoveryCheckpointScrubSummary {
     checkpoint_count: u64,
     first_generation: Option<u64>,
     latest_generation: Option<u64>,
-    metadata_object_count: u64,
-    metadata_payload_bytes: u64,
-    file_bytes: u64,
 }
 
 impl RecoveryCheckpointScrubSummary {
@@ -1404,22 +1351,6 @@ impl RecoveryCheckpointScrubSummary {
     #[must_use]
     pub const fn latest_generation(self) -> Option<u64> {
         self.latest_generation
-    }
-
-    /// Objects across every distinct verified file.
-    #[must_use]
-    pub const fn metadata_object_count(self) -> u64 {
-        self.metadata_object_count
-    }
-
-    #[must_use]
-    pub const fn metadata_payload_bytes(self) -> u64 {
-        self.metadata_payload_bytes
-    }
-
-    #[must_use]
-    pub const fn file_bytes(self) -> u64 {
-        self.file_bytes
     }
 }
 
@@ -1592,11 +1523,11 @@ struct DecodedCheckpointObject {
 
 /// Fully decodes one embedded object into its facts and outgoing references.
 fn decode_checkpoint_object(
-    encoded: &[u8],
+    object: VerifiedMetadataObject<'_>,
 ) -> Result<DecodedCheckpointObject, RecoveryCheckpointError> {
-    match metadata_object_kind(encoded)? {
+    match object.kind() {
         MetadataObjectKind::ManifestLeaf => {
-            let leaf = ManifestLeaf::decode(encoded)?;
+            let leaf = ManifestLeaf::decode_verified(object)?;
             let mut allocated = 0_u64;
             let mut chunks = Vec::new();
             for extent in leaf.extents() {
@@ -1621,7 +1552,8 @@ fn decode_checkpoint_object(
             })
         }
         MetadataObjectKind::ManifestInnerNode => {
-            let node = ManifestInnerNode::decode(encoded).map_err(ManifestTreeError::from)?;
+            let node =
+                ManifestInnerNode::decode_verified(object).map_err(ManifestTreeError::from)?;
             let child_level = node
                 .level()
                 .checked_sub(1)
@@ -1650,7 +1582,7 @@ fn decode_checkpoint_object(
             })
         }
         MetadataObjectKind::NamespaceRoot => {
-            let (kind, references) = match decode_namespace_object_references(encoded)? {
+            let (kind, references) = match object.namespace_references()? {
                 NamespaceObjectReferences::GraphRoot(shards) => (
                     RecoveryCheckpointObjectKind::NamespaceGraphRoot,
                     shards

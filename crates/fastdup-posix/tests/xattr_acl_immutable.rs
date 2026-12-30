@@ -339,13 +339,44 @@ fn mapped_service_root_controls_only_its_repository_and_waits_for_commit() {
     else {
         panic!("create reply");
     };
+    check_lock_file_handoff(&namespace, repository.attr.inode);
+    check_backup_handoff(&namespace, repository.attr.inode, entry.attr.inode);
+    assert_eq!(fence.0.lock().unwrap().len(), 2);
+
+    let (outside, _) = create(&namespace, b"outside.vbk");
+    assert_eq!(
+        namespace.dispatch(
+            VEEAM_ROOT,
+            Operation::SetFileFlags {
+                inode: outside,
+                flags: FS_IMMUTABLE_FL,
+            },
+        ),
+        Err(PosixError::PermissionDenied)
+    );
+    assert_eq!(
+        namespace.dispatch(
+            ROOT,
+            Operation::Rename {
+                parent: repository.attr.inode,
+                name: b"chain.vbk",
+                new_parent: ROOT_INODE,
+                new_name: b"escaped.vbk",
+                no_replace: true,
+            },
+        ),
+        Err(PosixError::CrossDevice)
+    );
+}
+
+fn check_lock_file_handoff(namespace: &Namespace, repository: InodeId) {
     let Reply::Created {
         entry: lock_file, ..
     } = namespace
         .dispatch(
             VEEAM_ROOT,
             Operation::Create {
-                parent: repository.attr.inode,
+                parent: repository,
                 name: b".veeam.1.lock",
                 mode: 0o600,
                 options: OpenOptions::READ_WRITE,
@@ -394,11 +425,14 @@ fn mapped_service_root_controls_only_its_repository_and_waits_for_commit() {
         ),
         Ok(Reply::Attr(attr)) if attr.uid == VEEAM_REPOSITORY_UID && attr.gid == VEEAM_REPOSITORY_GID
     ));
+}
+
+fn check_backup_handoff(namespace: &Namespace, repository: InodeId, inode: InodeId) {
     assert_eq!(
         namespace.dispatch(
             VEEAM_ROOT,
             Operation::SetAttributes {
-                inode: entry.attr.inode,
+                inode,
                 update: InodeAttributesUpdate {
                     gid: Some(VEEAM_ROOT.gid),
                     ..InodeAttributesUpdate::default()
@@ -407,6 +441,69 @@ fn mapped_service_root_controls_only_its_repository_and_waits_for_commit() {
         ),
         Err(PosixError::PermissionDenied)
     );
+    reject_unmapped_handoff(namespace, repository);
+    assert_eq!(
+        namespace.dispatch(
+            VEEAM_ROOT,
+            Operation::SetXattr {
+                inode,
+                name: b"user.unrelated",
+                value: b"denied",
+                mode: XattrSetMode::Upsert,
+            },
+        ),
+        Err(PosixError::PermissionDenied)
+    );
+    assert_eq!(
+        namespace.dispatch(
+            VEEAM_ROOT,
+            Operation::SetXattr {
+                inode,
+                name: b"user.immutable.until",
+                value: b"2030-01-01 00:00:00",
+                mode: XattrSetMode::Upsert,
+            },
+        ),
+        Ok(Reply::Empty)
+    );
+    assert!(matches!(
+        namespace.dispatch(
+            VEEAM_ROOT,
+            Operation::SetAttributes {
+                inode,
+                update: InodeAttributesUpdate {
+                    uid: Some(VEEAM_REPOSITORY_UID),
+                    gid: Some(VEEAM_REPOSITORY_GID),
+                    ..InodeAttributesUpdate::default()
+                },
+            },
+        ),
+        Ok(Reply::Attr(attr))
+            if attr.uid == VEEAM_REPOSITORY_UID && attr.gid == VEEAM_REPOSITORY_GID
+    ));
+    assert_eq!(
+        namespace.dispatch(
+            OWNER,
+            Operation::SetFileFlags {
+                inode,
+                flags: FS_IMMUTABLE_FL,
+            },
+        ),
+        Err(PosixError::PermissionDenied)
+    );
+    assert_eq!(
+        namespace.dispatch(
+            VEEAM_ROOT,
+            Operation::SetFileFlags {
+                inode,
+                flags: FS_IMMUTABLE_FL,
+            },
+        ),
+        Ok(Reply::Empty)
+    );
+}
+
+fn reject_unmapped_handoff(namespace: &Namespace, repository: InodeId) {
     let Reply::Created {
         entry: wrong_handoff,
         ..
@@ -414,7 +511,7 @@ fn mapped_service_root_controls_only_its_repository_and_waits_for_commit() {
         .dispatch(
             VEEAM_ROOT,
             Operation::Create {
-                parent: repository.attr.inode,
+                parent: repository,
                 name: b"wrong.lock",
                 mode: 0o600,
                 options: OpenOptions::READ_WRITE,
@@ -439,91 +536,6 @@ fn mapped_service_root_controls_only_its_repository_and_waits_for_commit() {
             },
         ),
         Err(PosixError::PermissionDenied)
-    );
-    assert_eq!(
-        namespace.dispatch(
-            VEEAM_ROOT,
-            Operation::SetXattr {
-                inode: entry.attr.inode,
-                name: b"user.unrelated",
-                value: b"denied",
-                mode: XattrSetMode::Upsert,
-            },
-        ),
-        Err(PosixError::PermissionDenied)
-    );
-    assert_eq!(
-        namespace.dispatch(
-            VEEAM_ROOT,
-            Operation::SetXattr {
-                inode: entry.attr.inode,
-                name: b"user.immutable.until",
-                value: b"2030-01-01 00:00:00",
-                mode: XattrSetMode::Upsert,
-            },
-        ),
-        Ok(Reply::Empty)
-    );
-    assert!(matches!(
-        namespace.dispatch(
-            VEEAM_ROOT,
-            Operation::SetAttributes {
-                inode: entry.attr.inode,
-                update: InodeAttributesUpdate {
-                    uid: Some(VEEAM_REPOSITORY_UID),
-                    gid: Some(VEEAM_REPOSITORY_GID),
-                    ..InodeAttributesUpdate::default()
-                },
-            },
-        ),
-        Ok(Reply::Attr(attr))
-            if attr.uid == VEEAM_REPOSITORY_UID && attr.gid == VEEAM_REPOSITORY_GID
-    ));
-    assert_eq!(
-        namespace.dispatch(
-            OWNER,
-            Operation::SetFileFlags {
-                inode: entry.attr.inode,
-                flags: FS_IMMUTABLE_FL,
-            },
-        ),
-        Err(PosixError::PermissionDenied)
-    );
-    assert_eq!(
-        namespace.dispatch(
-            VEEAM_ROOT,
-            Operation::SetFileFlags {
-                inode: entry.attr.inode,
-                flags: FS_IMMUTABLE_FL,
-            },
-        ),
-        Ok(Reply::Empty)
-    );
-    assert_eq!(fence.0.lock().unwrap().len(), 2);
-
-    let (outside, _) = create(&namespace, b"outside.vbk");
-    assert_eq!(
-        namespace.dispatch(
-            VEEAM_ROOT,
-            Operation::SetFileFlags {
-                inode: outside,
-                flags: FS_IMMUTABLE_FL,
-            },
-        ),
-        Err(PosixError::PermissionDenied)
-    );
-    assert_eq!(
-        namespace.dispatch(
-            ROOT,
-            Operation::Rename {
-                parent: repository.attr.inode,
-                name: b"chain.vbk",
-                new_parent: ROOT_INODE,
-                new_name: b"escaped.vbk",
-                no_replace: true,
-            },
-        ),
-        Err(PosixError::CrossDevice)
     );
 }
 

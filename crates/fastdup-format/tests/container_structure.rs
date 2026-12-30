@@ -12,7 +12,12 @@ fn structure(image: &[u8]) -> Result<ContainerStructure, FormatError> {
         &image[..HEADER_BYTES],
         &image[image.len() - 4096..],
         image.len() as u64,
-        |offset, length| Ok(image[offset as usize..offset as usize + length].to_vec()),
+        |offset, length| {
+            Ok(
+                image[usize::try_from(offset).unwrap()..usize::try_from(offset).unwrap() + length]
+                    .to_vec(),
+            )
+        },
     )
 }
 
@@ -27,7 +32,7 @@ fn complete_structure_requires_no_payload_read() {
         &image[image.len() - 4096..],
         image.len() as u64,
         |offset, length| {
-            let start = offset as usize;
+            let start = usize::try_from(offset).unwrap();
             assert!(
                 start + length <= payload_start || start >= payload_end,
                 "payload read during startup"
@@ -52,11 +57,14 @@ fn payload_corruption_is_deferred_but_full_verification_rejects_it() {
 #[test]
 fn corruption_at_each_structural_boundary_fails_closed() {
     let image = fixture();
-    let index = structure(&image)
-        .unwrap()
-        .descriptor()
-        .layout()
-        .index_offset as usize;
+    let index = usize::try_from(
+        structure(&image)
+            .unwrap()
+            .descriptor()
+            .layout()
+            .index_offset,
+    )
+    .unwrap();
     for offset in [
         40,
         HEADER_BYTES + 12,

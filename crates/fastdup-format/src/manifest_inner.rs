@@ -1,6 +1,9 @@
 use core::fmt;
 
-use crate::metadata::{MANIFEST_INNER_KIND, decode_metadata_object, encode_metadata_object};
+use crate::metadata::{
+    MANIFEST_INNER_KIND, VerifiedMetadataObject, decode_metadata_object,
+    encode_metadata_object_with_id,
+};
 use crate::{
     MAX_METADATA_OBJECT_BYTES, METADATA_HEADER_BYTES, MetadataFormatError, MetadataObjectId,
 };
@@ -154,6 +157,15 @@ impl ManifestInnerNode {
     ///
     /// Returns partition, arithmetic, size, allocation, or envelope failures.
     pub fn encode(&self) -> Result<Vec<u8>, ManifestInnerNodeError> {
+        self.encode_with_id().map(|(bytes, _)| bytes)
+    }
+
+    /// Returns the canonical image and its computed envelope identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and encoding errors as [`Self::encode`].
+    pub fn encode_with_id(&self) -> Result<(Vec<u8>, MetadataObjectId), ManifestInnerNodeError> {
         validate_node(self.file_length, self.level, &self.children)?;
         let payload_length = payload_length(self.children.len())?;
         let mut payload = Vec::new();
@@ -199,7 +211,10 @@ impl ManifestInnerNode {
                 put_u64(entry, 48, allocated_bytes);
             }
         }
-        Ok(encode_metadata_object(MANIFEST_INNER_KIND, &payload)?)
+        Ok(encode_metadata_object_with_id(
+            MANIFEST_INNER_KIND,
+            &payload,
+        )?)
     }
 
     /// Decodes and fully validates one content-addressed inner Manifest node.
@@ -211,7 +226,18 @@ impl ManifestInnerNode {
     /// Returns envelope, header, count, allocation, child, or partition errors.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestInnerNodeError> {
         let object = decode_metadata_object(Some(MANIFEST_INNER_KIND), bytes)?;
-        let payload = object.payload;
+        Self::decode_verified(object)
+    }
+
+    /// Decodes the typed payload of an already verified envelope.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different object kind or any payload schema violation.
+    pub fn decode_verified(
+        object: VerifiedMetadataObject<'_>,
+    ) -> Result<Self, ManifestInnerNodeError> {
+        let payload = object.payload_for(MANIFEST_INNER_KIND)?;
         if payload.len() < MANIFEST_INNER_HEADER_BYTES
             || &payload[0..8] != MANIFEST_INNER_MAGIC
             || get_u16(payload, 8) != FORMAT_VERSION

@@ -34,9 +34,7 @@ const SHINGLE_BYTES: usize = 32;
 const SHINGLE_ROTATION: u32 = 32;
 const MINIMIZER_SPAN: usize = 64;
 const MAX_MINIMIZERS_V1: usize = MAX_LOGICAL_CHUNK_BYTES.div_ceil(MINIMIZER_SPAN);
-// Every minimizer contributes one +/-1 vote. Keep the accumulator width tied
-// to the durable profile's Chunk/span bounds, including the final partial span.
-const _: () = assert!(MAX_MINIMIZERS_V1 <= i16::MAX as usize);
+mod fingerprint;
 const DELTA_DEPENDENCY_BYTES: u32 = 32;
 const DELTA_RUN_COUNT_BYTES: u32 = 4;
 const DELTA_RUN_ENTRY_BYTES: u32 = 8;
@@ -78,49 +76,8 @@ impl SimilarityFingerprint {
     /// Local edits affect the rolling shingles and bounded minimizer spans
     /// that cover them rather than mixing every later byte into one state.
     pub(crate) fn v1(bytes: &[u8]) -> Result<Self, SimilarityError> {
-        Self::v1_with_vector(bytes, crate::similarity_simd::available())
-    }
-
-    fn v1_with_vector(bytes: &[u8], vector_votes: bool) -> Result<Self, SimilarityError> {
         validate_chunk_length(bytes.len())?;
-
-        let mut accumulator = FingerprintAccumulator::new(vector_votes);
-        if bytes.len() < SHINGLE_BYTES {
-            let mut shingle = 0_u64;
-            for &byte in bytes {
-                shingle = shingle.rotate_left(1) ^ byte_hash(byte);
-            }
-            accumulator.observe_shingle(shingle);
-        } else {
-            let mut rolling = 0_u64;
-            for &byte in &bytes[..SHINGLE_BYTES] {
-                rolling = rolling.rotate_left(1) ^ byte_hash(byte);
-            }
-            accumulator.observe_shingle(rolling);
-
-            // The first shingle already occupies one slot. Keep the rolling
-            // dependency in the inner loop, but commit span bookkeeping once
-            // per 64 shingles. This preserves the exact v1 minimizer boundaries.
-            let mut offset = SHINGLE_BYTES;
-            while offset < bytes.len() {
-                let take = (MINIMIZER_SPAN - accumulator.span_length).min(bytes.len() - offset);
-                let mut minimum = accumulator.span_minimum;
-                for position in offset..offset + take {
-                    rolling = rolling.rotate_left(1)
-                        ^ byte_hash(bytes[position - SHINGLE_BYTES]).rotate_left(SHINGLE_ROTATION)
-                        ^ byte_hash(bytes[position]);
-                    minimum = minimum.min(rolling);
-                }
-                accumulator.span_minimum = minimum;
-                accumulator.span_length += take;
-                if accumulator.span_length == MINIMIZER_SPAN {
-                    accumulator.commit_minimizer();
-                }
-                offset += take;
-            }
-        }
-
-        Ok(accumulator.finish())
+        Ok(fingerprint::compute(bytes))
     }
 
     /// Returns the stable scalar ordering material used only for bounded
@@ -170,94 +127,6 @@ impl SimilarityFingerprint {
             .map(|(left, right)| (left ^ right).count_ones())
             .sum::<u32>();
         u16::try_from(distance).map_err(|_| SimilarityError::ArithmeticOverflow)
-    }
-}
-
-struct FingerprintAccumulator {
-    superfeatures: [u64; 4],
-    sketch_votes: [i16; 512],
-    span_minimum: u64,
-    span_length: usize,
-    minimizer_count: usize,
-    vector_votes: bool,
-}
-
-impl FingerprintAccumulator {
-    const fn new(vector_votes: bool) -> Self {
-        Self {
-            superfeatures: [u64::MAX; 4],
-            sketch_votes: [0; 512],
-            span_minimum: u64::MAX,
-            span_length: 0,
-            minimizer_count: 0,
-            vector_votes,
-        }
-    }
-
-    fn observe_shingle(&mut self, shingle: u64) {
-        self.span_minimum = self.span_minimum.min(shingle);
-        self.span_length += 1;
-        if self.span_length == MINIMIZER_SPAN {
-            self.commit_minimizer();
-        }
-    }
-
-    fn commit_minimizer(&mut self) {
-        assert!(
-            self.minimizer_count < MAX_MINIMIZERS_V1,
-            "ASSERT: v1 vote accumulation remains inside its i16 bound"
-        );
-        assert_ne!(
-            self.span_length, 0,
-            "ASSERT: a minimizer commit always has an observed shingle"
-        );
-        let minimizer = self.span_minimum;
-        for (slot, seed) in self.superfeatures.iter_mut().zip(SUPERFEATURE_SEEDS) {
-            *slot = (*slot).min(mix64(minimizer ^ seed));
-        }
-        let words = SKETCH_SEEDS.map(|seed| mix64(minimizer ^ seed));
-        if self.vector_votes {
-            crate::similarity_simd::update_votes(&mut self.sketch_votes, words);
-        } else {
-            for (word_index, word) in words.into_iter().enumerate() {
-                let votes = &mut self.sketch_votes[word_index * 64..(word_index + 1) * 64];
-                for (bit, vote) in votes.iter_mut().enumerate() {
-                    if word & (1_u64 << bit) == 0 {
-                        *vote -= 1;
-                    } else {
-                        *vote += 1;
-                    }
-                }
-            }
-        }
-        self.minimizer_count += 1;
-        self.span_minimum = u64::MAX;
-        self.span_length = 0;
-    }
-
-    fn finish(mut self) -> SimilarityFingerprint {
-        if self.span_length != 0 {
-            self.commit_minimizer();
-        }
-        assert_ne!(
-            self.minimizer_count, 0,
-            "ASSERT: every nonempty chunk produces at least one minimizer"
-        );
-
-        let mut sketch = [0_u64; 8];
-        for (word_index, output) in sketch.iter_mut().enumerate() {
-            let votes = &self.sketch_votes[word_index * 64..(word_index + 1) * 64];
-            for (bit, vote) in votes.iter().enumerate() {
-                if *vote > 0 {
-                    *output |= 1_u64 << bit;
-                }
-            }
-        }
-        SimilarityFingerprint {
-            profile: SIMILARITY_PROFILE_V1,
-            superfeatures: self.superfeatures,
-            sketch,
-        }
     }
 }
 
@@ -1594,110 +1463,111 @@ mod tests {
         assert_eq!(fingerprint.distance(fingerprint), Ok(0));
     }
 
-    #[test]
-    fn blocked_shingles_match_the_original_bytewise_profile_at_span_edges() {
-        let mut lengths = (1..=224).collect::<Vec<_>>();
-        lengths.extend([4095, 4096, 4097, 65535, 65536, 65537, 262_144]);
-        for length in lengths {
-            let bytes = fixture_bytes(length, 0x8295);
-            let mut accumulator = super::FingerprintAccumulator::new(false);
-            if length < super::SHINGLE_BYTES {
-                let rolling = bytes.iter().fold(0_u64, |rolling, &byte| {
-                    rolling.rotate_left(1) ^ byte_hash(byte)
-                });
-                accumulator.observe_shingle(rolling);
-            } else {
-                let mut rolling = bytes[..super::SHINGLE_BYTES]
-                    .iter()
-                    .fold(0_u64, |rolling, &byte| {
-                        rolling.rotate_left(1) ^ byte_hash(byte)
-                    });
-                accumulator.observe_shingle(rolling);
-                for offset in super::SHINGLE_BYTES..length {
-                    rolling = rolling.rotate_left(1)
-                        ^ byte_hash(bytes[offset - super::SHINGLE_BYTES])
-                            .rotate_left(super::SHINGLE_ROTATION)
-                        ^ byte_hash(bytes[offset]);
-                    accumulator.observe_shingle(rolling);
+    // Independent bytewise v1 oracle. Keep signed votes and the original
+    // serial shingle order here so both optimizations are checked together.
+    fn scalar_fingerprint(bytes: &[u8]) -> SimilarityFingerprint {
+        let mut votes = [0_i32; 512];
+        let mut superfeatures = [u64::MAX; 4];
+        let mut rolling = 0_u64;
+        let mut minimum = u64::MAX;
+        let mut count = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            rolling = rolling.rotate_left(1) ^ byte_hash(byte);
+            if i >= SHINGLE_BYTES {
+                rolling ^= byte_hash(bytes[i - SHINGLE_BYTES]).rotate_left(SHINGLE_ROTATION);
+            }
+            if i + 1 < SHINGLE_BYTES.min(bytes.len()) {
+                continue;
+            }
+            minimum = minimum.min(rolling);
+            count += 1;
+            if count == MINIMIZER_SPAN || i + 1 == bytes.len() {
+                for (slot, seed) in superfeatures.iter_mut().zip(SUPERFEATURE_SEEDS) {
+                    *slot = (*slot).min(mix64(minimum ^ seed));
+                }
+                for (group, seed) in votes.as_chunks_mut::<64>().0.iter_mut().zip(SKETCH_SEEDS) {
+                    let word = mix64(minimum ^ seed);
+                    for (bit, vote) in group.iter_mut().enumerate() {
+                        *vote += if word & (1 << bit) != 0 { 1 } else { -1 };
+                    }
+                }
+                count = 0;
+                minimum = u64::MAX;
+            }
+        }
+        let mut sketch = [0; 8];
+        for (word, group) in sketch.iter_mut().zip(votes.as_chunks::<64>().0) {
+            for (bit, &vote) in group.iter().enumerate() {
+                if vote > 0 {
+                    *word |= 1 << bit;
                 }
             }
+        }
+        SimilarityFingerprint {
+            profile: SIMILARITY_PROFILE_V1,
+            superfeatures,
+            sketch,
+        }
+    }
+
+    #[test]
+    fn blocked_shingles_match_the_original_bytewise_profile_at_span_edges() {
+        let bytes = fixture_bytes(MAX_LOGICAL_CHUNK_BYTES + 3, 0x8295);
+        for length in (1..=832).chain([
+            1023, 1024, 1055, 4095, 4096, 4097, 16_384, 65_535, 65_536, 65_537, 262_143, 262_144,
+        ]) {
+            let input = &bytes[3..3 + length];
             assert_eq!(
-                SimilarityFingerprint::v1(&bytes).unwrap(),
-                accumulator.finish(),
+                SimilarityFingerprint::v1(input).unwrap(),
+                scalar_fingerprint(input),
                 "v1 changed at length {length}"
             );
         }
     }
 
     #[test]
-    fn byte_hash_table_and_avx2_votes_match_the_scalar_profile_oracle() {
+    fn low_entropy_and_periodic_data_match_the_bytewise_profile() {
         for byte in 0_u8..=u8::MAX {
             assert_eq!(byte_hash(byte), mix64(BYTE_HASH_SEED ^ u64::from(byte)));
         }
-        if !crate::similarity_simd::available() {
-            return;
-        }
-
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        for length in [1, 31, 32, 33, 95, 96, 97, 4_096, 65_536, 262_144] {
-            let mut bytes = Vec::with_capacity(length);
-            for _ in 0..length {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                bytes.push(state.to_le_bytes()[0]);
+        for period in [1, 2, 31, 32, 63, 64, 65, 256] {
+            let bytes: Vec<_> = (0..MAX_LOGICAL_CHUNK_BYTES)
+                .map(|i| u8::try_from(i % period).unwrap())
+                .collect();
+            for length in [31, 95, 287, 543, 16_383, 65_536, MAX_LOGICAL_CHUNK_BYTES] {
+                let input = &bytes[..length];
+                assert_eq!(
+                    SimilarityFingerprint::v1(input).unwrap(),
+                    scalar_fingerprint(input),
+                    "v1 changed at period {period} length {length}"
+                );
             }
-            assert_eq!(
-                SimilarityFingerprint::v1_with_vector(&bytes, true),
-                SimilarityFingerprint::v1_with_vector(&bytes, false),
-                "AVX2 votes changed profile v1 at length {length}"
-            );
         }
     }
 
     #[test]
     #[ignore = "manual release-mode Similarity fingerprint microbenchmark"]
-    fn similarity_fingerprint_scalar_and_avx2_microbenchmark() {
-        if !crate::similarity_simd::available() {
-            eprintln!("AVX2 unavailable on this x86-64 host");
-            return;
-        }
-        let bytes = fixture_bytes(256 * 1_024, 0x5a17_2026_0827);
-        let rounds = 16_u32;
-        let samples = 7_usize;
-        let measure = |vector_votes| {
-            let started = Instant::now();
-            for _ in 0..rounds {
-                black_box(
-                    SimilarityFingerprint::v1_with_vector(black_box(&bytes), vector_votes)
-                        .expect("benchmark fixture is valid"),
-                );
+    fn similarity_fingerprint_microbenchmark() {
+        for length in [16_384, 65_536, 262_144] {
+            let bytes = fixture_bytes(length, 0x5a17_2026_0827);
+            assert_eq!(
+                SimilarityFingerprint::v1(&bytes).unwrap(),
+                scalar_fingerprint(&bytes)
+            );
+            let mut timings = [0_u128; 11];
+            for time in &mut timings {
+                let started = Instant::now();
+                for _ in 0..(8 << 20) / length {
+                    black_box(SimilarityFingerprint::v1(black_box(&bytes)).unwrap());
+                }
+                *time = started.elapsed().as_nanos();
             }
-            started.elapsed()
-        };
-        let mut scalar_samples = Vec::with_capacity(samples);
-        let mut avx2_samples = Vec::with_capacity(samples);
-        for sample in 0..samples {
-            if sample % 2 == 0 {
-                scalar_samples.push(measure(false));
-                avx2_samples.push(measure(true));
-            } else {
-                avx2_samples.push(measure(true));
-                scalar_samples.push(measure(false));
-            }
+            timings.sort_unstable();
+            eprintln!(
+                "similarity_fingerprint length={length} median_MBps={}",
+                (8_u128 << 20) * 1000 / timings[5]
+            );
         }
-        scalar_samples.sort_unstable();
-        avx2_samples.sort_unstable();
-        let scalar = scalar_samples[samples / 2];
-        let avx2 = avx2_samples[samples / 2];
-        let logical_bytes = f64::from(rounds)
-            * f64::from(u32::try_from(bytes.len()).expect("benchmark Chunk length fits u32"));
-        println!(
-            "similarity_fingerprint median_samples={samples} scalar_ns_per_byte={:.3} avx2_ns_per_byte={:.3} speedup={:.3}x",
-            scalar.as_secs_f64() * 1_000_000_000.0 / logical_bytes,
-            avx2.as_secs_f64() * 1_000_000_000.0 / logical_bytes,
-            scalar.as_secs_f64() / avx2.as_secs_f64(),
-        );
     }
 
     #[test]

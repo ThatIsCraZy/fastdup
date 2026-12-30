@@ -222,7 +222,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _appliance_lease =
         ApplianceLease::acquire(&metadata_root, ApplianceLeaseOwner::WritableDaemon)?;
     mount_recovery::ensure_mount_directory(&mount_path)?;
-    let _allocator_reclaimer = fastdup_store::AllocatorReclaimer::start()?;
+    let _allocator_reclaimer =
+        fastdup_store::AllocatorReclaimer::start_with_peer_demand(veeam_transport_demand)?;
     let recovery_latch = arm_recovery_latch(&metadata_root)?;
     let metadata_pool = FsStorageIo::open(&metadata_root)?.with_metadata_read_telemetry();
     let data_pool = FsStorageIo::open(&container_root)?;
@@ -402,11 +403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     record_checkpoint_attempt(&appliance, &mut durability, checkpoint_started);
                 }
             }
-            dirty_bytes = appliance
-                .namespace()
-                .wait_for_checkpointable_dirty_payload(CHECKPOINT_DIRTY_PAYLOAD_BYTES_V1) => {
-                appliance.namespace().pause_mutation_admission_for(fastdup_posix::AdmissionPauseReason::DirtyPressure);
-                emit_checkpoint_pressure(&appliance, dirty_bytes, false);
+            () = pause_for_checkpoint_pressure(&appliance, &capacity_source, false) => {
                 if let Err(error) = checkpoint_cycle(
                     Arc::clone(&appliance),
                     gc_runtime.cancellation.clone(),
@@ -601,6 +598,39 @@ fn parse_mount_arguments() -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::e
         return Err("metadata and container roots must be distinct".into());
     }
     Ok((mount_path, metadata_root, container_root))
+}
+
+// The native transport starts one process per task before allocating its
+// buffers. Only inspect the dedicated service cgroup, never unrelated tasks.
+// Without a live container or readable counters, use normal host pressure.
+fn veeam_transport_demand(effective: u64) -> u64 {
+    let group = std::path::Path::new(
+        "/sys/fs/cgroup/system.slice/fastdup-veeam.service/payload/system.slice/veeamtransport.service",
+    );
+    transport_demand(group, effective).unwrap_or(0)
+}
+
+fn transport_demand(group: &std::path::Path, effective: u64) -> Option<u64> {
+    // A native full measured 840–935 MiB per worker, including swapped
+    // pages. One process is the idle daemon. Bound the total forecast and
+    // subtract existing charges already reflected in MemAvailable.
+    const WORKER_BYTES: u64 = 1 << 30;
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let workers = procs.lines().count().saturating_sub(1) as u64;
+    if workers == 0 {
+        return Some(0);
+    }
+    let used = std::fs::read_to_string(group.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(
+        workers
+            .saturating_mul(WORKER_BYTES)
+            .min(effective / 3)
+            .saturating_sub(used),
+    )
 }
 
 fn validate_memory_budget_policy() -> Result<(), Box<dyn std::error::Error>> {
@@ -1507,7 +1537,21 @@ fn emit_cpu_phase_state(label: &str, status: fastdup_appliance::CpuPhaseStatus) 
     );
 }
 
-fn emit_checkpoint_pressure(appliance: &FsAppliance, dirty_bytes: u64, running: bool) {
+async fn pause_for_checkpoint_pressure(
+    appliance: &FsAppliance,
+    capacity_source: &TieredStatFsSource,
+    running: bool,
+) {
+    let capacity = capacity_source.commit_capacity_governor();
+    let (bytes, source) = tokio::select! {
+        dirty = appliance.namespace().wait_for_checkpointable_dirty_payload(CHECKPOINT_DIRTY_PAYLOAD_BYTES_V1) =>
+            (dirty, "active dirty"),
+        reserved = capacity.wait_for_metadata_pressure() =>
+            (reserved, "reserved metadata"),
+    };
+    appliance
+        .namespace()
+        .pause_mutation_admission_for(fastdup_posix::AdmissionPauseReason::DirtyPressure);
     let staged = appliance.write_through_status();
     let context = if running {
         " while a checkpoint was running"
@@ -1515,7 +1559,7 @@ fn emit_checkpoint_pressure(appliance: &FsAppliance, dirty_bytes: u64, running: 
         ""
     };
     eprintln!(
-        "checkpoint pressure reached {dirty_bytes} active dirty bytes{context}; mutation admission is closed; active_lanes={} buffered_bytes={} sealed={} degraded={}",
+        "checkpoint pressure reached {bytes} {source} bytes{context}; mutation admission is closed; active_lanes={} buffered_bytes={} sealed={} degraded={}",
         staged.active_lanes(),
         staged.buffered_bytes(),
         staged.sealed_uncommitted_containers(),
@@ -1648,11 +1692,7 @@ async fn checkpoint_cycle(
                 }
                 worker.await?
             }
-            dirty_bytes = appliance
-                .namespace()
-                .wait_for_checkpointable_dirty_payload(CHECKPOINT_DIRTY_PAYLOAD_BYTES_V1) => {
-                appliance.namespace().pause_mutation_admission_for(fastdup_posix::AdmissionPauseReason::DirtyPressure);
-                emit_checkpoint_pressure(&appliance, dirty_bytes, true);
+            () = pause_for_checkpoint_pressure(&appliance, capacity_source, true) => {
                 force_transient_checkpoint_staging_gate(&appliance);
                 worker.await?
             }
@@ -2123,6 +2163,29 @@ mod tests {
     use fastdup_appliance::request_online_gc_now;
 
     use super::*;
+
+    #[test]
+    fn transport_forecast_tracks_live_workers_and_subtracts_charged_ram() {
+        const GIB: u64 = 1 << 30;
+        let group = PathBuf::from(std::env::var_os("TMPDIR").expect("workspace test directory"))
+            .join(format!("fastdup-transport-{}", std::process::id()));
+        std::fs::create_dir(&group).unwrap();
+        let procs = group.join("cgroup.procs");
+        let charged = group.join("memory.current");
+        assert_eq!(transport_demand(&group, 12 * GIB), None);
+        std::fs::write(&procs, "41\n").unwrap();
+        assert_eq!(transport_demand(&group, 12 * GIB), Some(0));
+        std::fs::write(&procs, "41\n42\n43\n").unwrap();
+        assert_eq!(transport_demand(&group, 12 * GIB), None);
+        std::fs::write(&charged, "unknown\n").unwrap();
+        assert_eq!(transport_demand(&group, 12 * GIB), None);
+        std::fs::write(&charged, format!("{}\n", GIB / 2)).unwrap();
+        assert_eq!(transport_demand(&group, 12 * GIB), Some(3 * GIB / 2));
+        assert_eq!(transport_demand(&group, 3 * GIB), Some(GIB / 2));
+        std::fs::write(&charged, (3 * GIB).to_string()).unwrap();
+        assert_eq!(transport_demand(&group, 12 * GIB), Some(0));
+        std::fs::remove_dir_all(group).unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_checkpoint_releases_maintenance_before_admission_timeout() {

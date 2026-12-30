@@ -10,6 +10,7 @@ mod adaptive;
 mod aligned;
 mod compression;
 mod dependent;
+mod directory;
 mod envelope;
 mod image;
 mod payload;
@@ -40,7 +41,7 @@ pub use recovery::{
     ContainerRecordRange, ContainerRecoveryEnvelope, RecoveryIndexCandidate,
     SealedContainerDescriptor, VerifiedRecordPayloads, VerifiedRecoveryIndex,
 };
-pub use structure::{ContainerStructure, StructuralChunk};
+pub use structure::{ContainerStructure, StructuralChunk, StructuredContainerImage};
 pub use summary::ContainerIntrinsicSummary;
 
 pub const HEADER_BYTES: usize = 4_096;

@@ -86,12 +86,57 @@ fn append_writer_matches_zeroed_image_for_all_record_plans_and_verifies() {
         })
         .unwrap();
     assert_eq!(verified.locations().len(), 7);
+    assert_eq!(verified.locations(), actual.publication.locations());
+    assert_eq!(verified.raw_locations(), actual.publication.raw_locations());
+    let reread =
+        SealedContainer::verify_publication_with_dependent_resolver(&actual.bytes, &mut |_| {
+            Ok(base.clone())
+        })
+        .unwrap();
+    assert_eq!(reread, actual.publication);
+    check_scrub_proof(&actual.bytes, &actual.publication, &base);
     let mut corrupted = actual.bytes.clone();
     corrupted[HEADER_BYTES + RAW_PAYLOAD_OFFSET] ^= 1;
     assert!(
         SealedContainer::decode_with_dependent_resolver(&corrupted, &mut |_| Ok(base.clone()))
             .is_err()
     );
+}
+
+fn check_scrub_proof(bytes: &[u8], expected: &crate::VerifiedContainerPublication, base: &[u8]) {
+    let inspected = crate::StructuredContainerImage::inspect(bytes).unwrap();
+    assert_eq!(
+        inspected.structure().chunks().len(),
+        expected.locations().len()
+    );
+    let (_, verified) = inspected
+        .verify_payloads(&mut |_| Ok(base.to_vec()))
+        .unwrap();
+    assert_eq!(&verified, expected);
+    assert!(
+        crate::StructuredContainerImage::inspect(bytes)
+            .unwrap()
+            .verify_payloads(&mut |_| Ok(vec![0; base.len()]))
+            .is_err()
+    );
+    // Payload damage does not change the structural commitment. No Record
+    // may escape the final CRC and Chunk identity checks, including the last.
+    for location in expected
+        .locations()
+        .iter()
+        .filter(|location| location.chunk_ordinal() == 0)
+    {
+        let start = usize::try_from(location.record_offset()).unwrap();
+        let payload = start + get_u32(bytes, start + 40) as usize;
+        let mut damaged = bytes.to_vec();
+        damaged[payload] ^= 1;
+        let inspected = crate::StructuredContainerImage::inspect(&damaged).unwrap();
+        assert!(
+            inspected
+                .verify_payloads(&mut |_| Ok(base.to_vec()))
+                .is_err()
+        );
+    }
 }
 
 fn assert_reordered_plans_match(

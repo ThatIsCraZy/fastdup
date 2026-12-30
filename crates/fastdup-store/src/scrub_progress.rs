@@ -202,14 +202,10 @@ impl<I: StorageIo> ContainerRepository<I> {
             .storage
             .read_structure_at(&name, length - FOOTER_BYTES, HEADER_BYTES)?;
         let descriptor = SealedContainerDescriptor::decode(&header, &footer, length)?;
-        if descriptor.container_id() != entry.id
-            || descriptor.container_generation() != entry.generation
-            || descriptor.container_hash() != entry.fingerprint
-            || descriptor.layout().chunk_entry_count as usize != entry.chunks.len()
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(descriptor.container_id() == entry.id
+            && descriptor.container_generation() == entry.generation
+            && descriptor.container_hash() == entry.fingerprint
+            && descriptor.layout().chunk_entry_count as usize == entry.chunks.len())
     }
 }
 
@@ -733,7 +729,9 @@ mod tests {
             image.len() as u64,
             |offset, length| {
                 Ok::<_, fastdup_format::FormatError>(
-                    image[offset as usize..offset as usize + length].to_vec(),
+                    image[usize::try_from(offset).unwrap()
+                        ..usize::try_from(offset).unwrap() + length]
+                        .to_vec(),
                 )
             },
         )

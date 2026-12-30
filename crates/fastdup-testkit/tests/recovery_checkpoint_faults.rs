@@ -391,8 +391,7 @@ fn independent_new_checkpoint_is_not_read_back_and_recovers_after_crash() {
         containers: containers.clone(),
         calls: Arc::clone(&verifier_calls),
     };
-    let _independent =
-        fastdup_store::ReadIntentScope::enter(fastdup_store::ReadIntent::Independent);
+    let independent = fastdup_store::ReadIntentScope::enter(fastdup_store::ReadIntent::Independent);
     let summary = checkpoints
         .publish(&source, &verifier)
         .expect("publish the new checkpoint under Independent intent")
@@ -407,16 +406,15 @@ fn independent_new_checkpoint_is_not_read_back_and_recovers_after_crash() {
         1,
         "explicit publication verifies the pinned source DATA graph once"
     );
-    let checkpoint_reads = destination
-        .read_names()
-        .into_iter()
-        .filter(|(_, name)| name.contains(".fdrc"))
-        .collect::<Vec<_>>();
     assert!(
-        checkpoint_reads.is_empty(),
-        "publication must not read back a fresh checkpoint image: {checkpoint_reads:?}"
+        !destination
+            .read_names()
+            .iter()
+            .any(|(_, name)| name.contains(".fdrc")),
+        "fresh checkpoint publication unexpectedly reread storage: {:?}",
+        destination.read_names()
     );
-    drop(_independent);
+    drop(independent);
 
     destination.crash();
     let replacement = GenerationRepository::new(MemoryStorageIo::new(), policy());
@@ -468,7 +466,10 @@ fn unchanged_committed_checkpoint_reuses_receipt_without_graph_or_destination_io
     let window = &recording.read_names()[reads_before..];
     assert!(
         window.iter().any(|(_, name)| name == "commit.wal"
-            || name.starts_with("commit.") && name.ends_with(".wal"))
+            || name.starts_with("commit.")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "wal"))
             && window
                 .iter()
                 .any(|(_, name)| name != "commit.wal" && name.starts_with("commit.")),

@@ -1,11 +1,9 @@
-//! Worker-local Zstd Prefix context. Only lifetime erasure after a complete
-//! native reset is unsafe; callers lend Base bytes for one synchronous call.
-//! A/B evidence: docs/benchmarks/hotpath-implementation-2026-09-05.md.
-#![allow(unsafe_code)]
+//! Worker-local Zstd Prefix encoder. Each call borrows one Base for one frame.
 
-use crate::reduction_prefix::ZstdPrefixError;
+use crate::reduction_prefix::{ZSTD_PREFIX_LEVEL_V1, ZstdPrefixError};
 use std::cell::RefCell;
-use zstd::zstd_safe::{CCtx, CParameter, ResetDirective};
+use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall;
+use zstd::zstd_safe::{CCtx, CDict, CParameter, is_error_kind};
 
 thread_local! {
     static ENCODER: RefCell<Option<CCtx<'static>>> = const { RefCell::new(None) };
@@ -14,63 +12,35 @@ thread_local! {
 pub(crate) fn compress(
     base: &[u8],
     target: &[u8],
-    output: &mut [u8],
-    level: i32,
+    output: &mut Vec<u8>,
+    prepared: Option<&CDict<'_>>,
 ) -> Result<Option<usize>, ZstdPrefixError> {
-    let context = ENCODER
-        .with(|slot| slot.borrow_mut().take())
-        .or_else(CCtx::try_create)
-        .ok_or(ZstdPrefixError::AllocationFailed)?;
-    compress_using(context, base, target, output, level)
-}
-
-fn compress_using<'a>(
-    mut context: CCtx<'a>,
-    base: &'a [u8],
-    target: &[u8],
-    output: &mut [u8],
-    level: i32,
-) -> Result<Option<usize>, ZstdPrefixError> {
-    let result = (|| {
-        context
-            .set_parameter(CParameter::CompressionLevel(level))
-            .map_err(|_| ZstdPrefixError::CompressionFailed)?;
-        context
-            .set_parameter(CParameter::NbWorkers(0))
-            .map_err(|_| ZstdPrefixError::CompressionFailed)?;
-        context
-            .set_pledged_src_size(Some(
-                u64::try_from(target.len()).map_err(|_| ZstdPrefixError::ArithmeticOverflow)?,
-            ))
-            .map_err(|_| ZstdPrefixError::CompressionFailed)?;
-        context
-            .ref_prefix(base)
-            .map_err(|_| ZstdPrefixError::CompressionFailed)?;
-        match context.compress2(output, target) {
+    ENCODER.with_borrow_mut(|slot| {
+        let context = if let Some(context) = slot {
+            context
+        } else {
+            let mut context = CCtx::try_create().ok_or(ZstdPrefixError::AllocationFailed)?;
+            context
+                .set_parameter(CParameter::CompressionLevel(ZSTD_PREFIX_LEVEL_V1))
+                .map_err(|_| ZstdPrefixError::CompressionFailed)?;
+            context
+                .set_parameter(CParameter::NbWorkers(0))
+                .map_err(|_| ZstdPrefixError::CompressionFailed)?;
+            slot.insert(context)
+        };
+        // The one-shot API detaches the prefix even on failure and retains
+        // the encoder parameters for the next trial.
+        let result = if let Some(table) = prepared {
+            context.compress_using_cdict(output, target, table)
+        } else {
+            context.compress_with_prefix(output, target, base)
+        };
+        match result {
             Ok(written) => Ok(Some(written)),
-            Err(error)
-                if zstd::zstd_safe::get_error_name(error) == "Destination buffer is too small" =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_error_kind(error, ZSTD_error_dstSize_tooSmall) => Ok(None),
             Err(_) => Err(ZstdPrefixError::CompressionFailed),
         }
-    })();
-    // A failed compression may leave the prefix attached. Reset on *every*
-    // outcome before Base can die. On reset failure, drop instead of pooling.
-    if context.reset(ResetDirective::SessionAndParameters).is_ok() {
-        // SAFETY: ZSTD_reset_session_and_parameters discards the active frame,
-        // all parameters, dictionaries and borrowed prefix references. NbWorkers
-        // is zero, so no worker can retain the caller's Base/output. CCtx's sole
-        // lifetime parameter describes those now-absent borrowed dictionaries;
-        // erasing it changes neither representation nor ownership. The unique
-        // context is moved into one thread-local slot, never aliased. Unwind or
-        // reset failure drops it while Base is still alive. No borrowed buffer
-        // or pointer is returned to the caller or pool.
-        let detached = unsafe { std::mem::transmute::<CCtx<'a>, CCtx<'static>>(context) };
-        ENCODER.with(|slot| *slot.borrow_mut() = Some(detached));
-    }
-    result
+    })
 }
 
 #[cfg(test)]
@@ -108,14 +78,19 @@ mod tests {
             let mut target = base.clone();
             target[31] ^= 0x63;
             target[4096] ^= 31;
+            match generation % 3 {
+                0 => target.truncate(base.len() - 1),
+                1 => target.push(0x42),
+                _ => {}
+            }
             for cap in [1, 32, 128, target.len()] {
                 let mut expected = vec![0; cap];
-                let mut actual = vec![0; cap];
+                let mut actual = Vec::with_capacity(cap);
                 let old = fresh(&base, &target, &mut expected);
-                let new = compress(&base, &target, &mut actual, 3).unwrap();
+                let new = compress(&base, &target, &mut actual, None).unwrap();
                 assert_eq!(old, new);
                 if let Some(length) = new {
-                    assert_eq!(expected[..length], actual[..length]);
+                    assert_eq!(expected[..length], actual);
                     let mut dc = zstd::zstd_safe::DCtx::create();
                     dc.ref_prefix(&base).unwrap();
                     let mut restored = vec![0; target.len()];
@@ -130,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release-mode A/B evidence for the scoped Prefix lifetime adapter"]
+    #[ignore = "release-mode A/B evidence for the worker-local Prefix encoder"]
     fn prefix_context_reuse_ab() {
         for length in [16 * 1024, 64 * 1024, 256 * 1024] {
             let base = fixture(length, 77);
@@ -145,11 +120,12 @@ mod tests {
                     let mode = (sample + side) % 2;
                     let started = Instant::now();
                     for _ in 0..rounds {
-                        let mut out = vec![0; length - 32];
+                        let mut out = Vec::with_capacity(length - 32);
                         let size = if mode == 0 {
+                            out.resize(length - 32, 0);
                             fresh(black_box(&base), black_box(&target), &mut out)
                         } else {
-                            compress(black_box(&base), black_box(&target), &mut out, 3).unwrap()
+                            compress(black_box(&base), black_box(&target), &mut out, None).unwrap()
                         };
                         black_box((out, size));
                     }

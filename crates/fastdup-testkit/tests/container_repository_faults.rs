@@ -117,24 +117,16 @@ fn every_after_effect_failpoint_recovers_to_absent_or_fully_verified() {
 }
 
 #[test]
-fn exact_length_is_finalized_before_verification_and_durability() {
+fn publication_writes_one_sealed_image_then_commits_the_name_without_reads() {
     let storage = MemoryStorageIo::new();
     let repository = ContainerRepository::new(storage.clone());
-
-    publish(&repository).expect("publish succeeds");
-
+    publish(&repository).unwrap();
     assert_eq!(
         storage.operations(),
-        vec![
+        [
             StorageOperation::CreateNew,
             StorageOperation::WriteAt,
-            StorageOperation::WriteAt,
-            StorageOperation::WriteAt,
             StorageOperation::SetLen,
-            StorageOperation::ObjectLen,
-            StorageOperation::ReadExactAt,
-            StorageOperation::ReadExactAt,
-            StorageOperation::ReadExactAt,
             StorageOperation::SyncFile,
             StorageOperation::PublishNoreplace,
             StorageOperation::SyncRoot,
@@ -143,22 +135,20 @@ fn exact_length_is_finalized_before_verification_and_durability() {
 }
 
 #[test]
-fn publish_rejects_a_valid_but_unexpected_writer_reread() {
-    let substitute = SealedContainer::encode(
-        ContainerId::new([0x6b; 16]).expect("substitute ID is nonzero"),
-        8,
-        &[b"different valid bytes".as_slice()],
-    )
-    .expect("substitute is independently valid");
+fn first_independent_read_rejects_a_valid_but_misdirected_container() {
+    let substitute_id = ContainerId::new([0x6b; 16]).unwrap();
+    let substitute =
+        SealedContainer::encode(substitute_id, 8, &[b"different valid bytes".as_slice()]).unwrap();
     let storage = MemoryStorageIo::with_read_substitution(substitute);
     let repository = ContainerRepository::new(storage.clone());
-
-    assert!(matches!(
-        publish(&repository),
-        Err(StoreError::PublishVerificationMismatch)
-    ));
+    publish(&repository).unwrap();
     storage.crash();
-    assert!(recover(&repository).is_empty());
+    let reopened = ContainerRepository::new(storage);
+    assert!(matches!(
+        reopened.recover_published(),
+        Err(StoreError::PublishedIdentityMismatch { name, header })
+            if name == container_id() && header == substitute_id
+    ));
 }
 
 #[test]

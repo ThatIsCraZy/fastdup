@@ -98,14 +98,10 @@ impl<I: StorageIo> GenerationRepository<I> {
     ) -> Result<Arc<Vec<u8>>, ManifestTreeError> {
         self.check_maintenance()?;
         self.metadata_cache.read(object_id, || {
-            // The bound is checked on what was actually read. Measuring the
-            // object first only repeats what the read already reports, because
-            // no other writer can resize it between the two operations.
-            let bytes = self.storage.read(&metadata_name(object_id))?;
-            if bytes.len() > MAX_METADATA_OBJECT_BYTES {
-                return Err(ManifestTreeError::IdentityMismatch(object_id));
-            }
-            Ok(bytes)
+            // Check the limit on the same open layout used for the payload.
+            self.storage
+                .read_bounded(&metadata_name(object_id), MAX_METADATA_OBJECT_BYTES as u64)?
+                .ok_or(ManifestTreeError::IdentityMismatch(object_id))
         })
     }
 
@@ -130,7 +126,7 @@ pub(super) fn parse_metadata_name(name: &str) -> Result<Option<MetadataObjectId>
         return Err(GenerationError::InvalidMetadataObjectName(name.to_owned()));
     }
     let mut bytes = [0_u8; 32];
-    for (output, pair) in bytes.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+    for (output, pair) in bytes.iter_mut().zip(encoded.as_bytes().as_chunks::<2>().0) {
         let (Some(high), Some(low)) = (decode_hex_nibble(pair[0]), decode_hex_nibble(pair[1]))
         else {
             return Err(GenerationError::InvalidMetadataObjectName(name.to_owned()));

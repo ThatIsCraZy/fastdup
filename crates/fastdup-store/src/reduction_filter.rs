@@ -90,7 +90,6 @@ const _: () = assert!(size_of::<BloomBlock>() == 64);
 #[derive(Debug)]
 pub struct BlockedBloomHint {
     blocks: LongLivedArena<BloomBlock>,
-    expected_keys: usize,
 }
 
 impl BlockedBloomHint {
@@ -127,10 +126,7 @@ impl BlockedBloomHint {
         ensure_budget(block_count * BLOOM_BYTES_PER_BLOCK, maximum_bytes)?;
         let blocks = LongLivedArena::try_filled(block_count, BloomBlock::default())
             .map_err(|_| HintStructureError::AllocationFailed)?;
-        Ok(Self {
-            blocks,
-            expected_keys,
-        })
+        Ok(Self { blocks })
     }
 
     /// Records a key as a non-authoritative membership hint.
@@ -168,11 +164,6 @@ impl BlockedBloomHint {
     #[must_use]
     pub fn block_count(&self) -> usize {
         self.blocks.len()
-    }
-
-    #[must_use]
-    pub const fn expected_keys(&self) -> usize {
-        self.expected_keys
     }
 
     /// Returns the exact block payload size of this filter.
@@ -230,7 +221,6 @@ const _: () = assert!(size_of::<CacheSet>() == 256);
 #[derive(Debug)]
 pub struct PerWorkerLocationHintCache {
     sets: Box<[CacheSet]>,
-    expected_entries: usize,
 }
 
 impl PerWorkerLocationHintCache {
@@ -253,10 +243,7 @@ impl PerWorkerLocationHintCache {
             .ok_or(HintStructureError::CapacityOverflow)?;
         ensure_budget(required_bytes, maximum_bytes)?;
         let sets = allocate_filled(set_count, CacheSet::default())?;
-        Ok(Self {
-            sets,
-            expected_entries,
-        })
+        Ok(Self { sets })
     }
 
     /// Remembers one unverified location hint using deterministic replacement.
@@ -315,25 +302,6 @@ impl PerWorkerLocationHintCache {
     #[must_use]
     pub fn set_count(&self) -> usize {
         self.sets.len()
-    }
-
-    #[must_use]
-    pub const fn expected_entries(&self) -> usize {
-        self.expected_entries
-    }
-
-    /// Returns the exact contiguous set payload size of this cache.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if a previously validated set count no longer fits a
-    /// `usize` byte size, which is an impossible production `ASSERT`.
-    #[must_use]
-    pub fn allocated_bytes(&self) -> usize {
-        self.sets
-            .len()
-            .checked_mul(size_of::<CacheSet>())
-            .expect("ASSERT: a constructed cache allocation size cannot overflow")
     }
 }
 
@@ -639,7 +607,7 @@ mod tests {
     fn fixture_key(seed: u64) -> ChunkId {
         let mut bytes = [0_u8; 32];
         let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-        for lane in bytes.chunks_exact_mut(8) {
+        for lane in bytes.as_chunks_mut::<8>().0 {
             state = mix64(state.wrapping_add(0xa076_1d64_78bd_642f));
             lane.copy_from_slice(&state.to_le_bytes());
         }

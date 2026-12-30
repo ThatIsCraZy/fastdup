@@ -3,8 +3,8 @@ use super::{MaintenanceContainerStorage, TelemetryStorageIo, runtime_telemetry};
 use fastdup_posix::Namespace;
 use fastdup_store::{
     ContainerRepository, DependentBasePinCollector, DependentBasePins, ExactIndexRunRepository,
-    FsStorageIo, SCRUB_RESUME_MAX_IOS, ScrubCertificate, ScrubCoverage, ScrubProgress,
-    ScrubResumePool, StorageIo,
+    FsStorageIo, IndependentObject, SCRUB_RESUME_MAX_IOS, ScrubCertificate, ScrubCoverage,
+    ScrubProgress, ScrubResumePool, StorageIo,
 };
 use std::fmt::Write as _;
 use std::io;
@@ -49,7 +49,7 @@ impl TestRecordGate {
 
     fn allow_all(&self) {
         *self.allowed.lock().expect("scrub test record lock") = usize::MAX;
-        let _changed = self.changed.notify_all();
+        self.changed.notify_all();
     }
 
     fn wait_until_allowed(&self, record: usize) {
@@ -641,6 +641,41 @@ fn read_only() -> io::Error {
     )
 }
 
+impl<I: StorageIo> PacedStorage<I> {
+    fn paced_read(
+        &self,
+        file: &IndependentObject<'_>,
+        offset: u64,
+        length: usize,
+    ) -> io::Result<Vec<u8>> {
+        let _reads = fastdup_store::MetadataReadScope::enter(
+            fastdup_store::MetadataReadReason::RecoveryScrub,
+        );
+        if length as u64 > fastdup_format::MAX_CONTAINER_BYTES {
+            return Err(io::Error::other("scrub range exceeds Container limit"));
+        }
+        let mut bytes = Vec::new();
+        if length > READ_QUANTUM {
+            bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+        }
+        while bytes.len() < length {
+            self.control.check_cancelled()?;
+            let start = Instant::now();
+            let count = (length - bytes.len()).min(READ_QUANTUM);
+            let position = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::other("scrub range overflow"))?;
+            let part = file.read_at(position, count)?;
+            self.control.after_read(count, start.elapsed())?;
+            if count == length {
+                return Ok(part);
+            }
+            bytes.extend_from_slice(&part);
+        }
+        Ok(bytes)
+    }
+}
+
 impl<I: StorageIo> StorageIo for PacedStorage<I> {
     fn create_new(&self, _: &str) -> io::Result<()> {
         Err(read_only())
@@ -655,41 +690,34 @@ impl<I: StorageIo> StorageIo for PacedStorage<I> {
         self.inner.object_len(name)
     }
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.read_bounded(name, u64::MAX)?
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
         let _reads = fastdup_store::MetadataReadScope::enter(
             fastdup_store::MetadataReadReason::RecoveryScrub,
         );
-        let length = self.inner.object_len(name)?;
-        if length > fastdup_format::MAX_CONTAINER_BYTES {
-            return Err(io::Error::other("scrub object exceeds Container limit"));
+        self.control.check_cancelled()?;
+        let file = self.inner.open_independent(name)?;
+        if file.logical_len() > maximum {
+            return Ok(None);
         }
-        self.read_exact_at(name, 0, usize::try_from(length).map_err(io::Error::other)?)
+        let length = usize::try_from(file.logical_len()).map_err(io::Error::other)?;
+        self.paced_read(&file, 0, length).map(Some)
+    }
+    fn open_independent<'a>(&'a self, name: &'a str) -> io::Result<IndependentObject<'a>> {
+        let _reads = fastdup_store::MetadataReadScope::enter(
+            fastdup_store::MetadataReadReason::RecoveryScrub,
+        );
+        self.control.check_cancelled()?;
+        let file = self.inner.open_independent(name)?;
+        Ok(IndependentObject::new(
+            file.logical_len(),
+            move |offset, length| self.paced_read(&file, offset, length),
+        ))
     }
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let _independent =
-            fastdup_store::ReadIntentScope::enter(fastdup_store::ReadIntent::Independent);
-        let _reads = fastdup_store::MetadataReadScope::enter(
-            fastdup_store::MetadataReadReason::RecoveryScrub,
-        );
-        if length as u64 > fastdup_format::MAX_CONTAINER_BYTES {
-            return Err(io::Error::other("scrub range exceeds Container limit"));
-        }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(length).map_err(io::Error::other)?;
-        while bytes.len() < length {
-            self.control.check_cancelled()?;
-            let start = Instant::now();
-            let count = (length - bytes.len()).min(READ_QUANTUM);
-            let position = offset
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| io::Error::other("scrub range overflow"))?;
-            let part = self.inner.read_exact_at(name, position, count)?;
-            if part.len() != count {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            bytes.extend_from_slice(&part);
-            self.control.after_read(count, start.elapsed())?;
-        }
-        Ok(bytes)
+        self.open_independent(name)?.read_at(offset, length)
     }
     fn read_structure_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let _reads = fastdup_store::MetadataReadScope::enter(
@@ -797,7 +825,8 @@ mod tests {
         control.pace.lock().unwrap().operations = 1;
         assert_eq!(control.resume_width(), 1);
         assert_eq!(control.resume_width(), 1);
-        control.pace.lock().unwrap().last_busy = Some(Instant::now() - Duration::from_secs(6));
+        control.pace.lock().unwrap().last_busy =
+            Some(Instant::now().checked_sub(Duration::from_secs(6)).unwrap());
         assert_eq!(control.resume_width(), 32);
     }
 
@@ -819,7 +848,7 @@ mod tests {
         let storage = MemoryStorageIo::new();
         let repository = ContainerRepository::new(storage.clone());
         let id = ContainerId::new([51; 16]).unwrap();
-        repository.publish_raw(id, 1, &[&[7; 65536]]).unwrap();
+        repository.publish_raw(id, 1, &[&vec![7; 65536]]).unwrap();
         let generations = GenerationRepository::new(
             MemoryStorageIo::new(),
             fastdup_appliance::checkpoint_policy_set(),
@@ -954,6 +983,16 @@ mod resume_tests {
     use fastdup_format::{ContainerId, NamespaceRoot};
     use fastdup_store::{GenerationRepository, TieredStorageIo};
 
+    async fn wait_until(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn orderly_stop_and_completed_worker_restart_reuse_current_round() {
         let root = std::env::temp_dir().join(format!(
@@ -1015,13 +1054,7 @@ mod resume_tests {
         };
         let (first, first_control, first_cache) = launch(Some(1));
         let first_gate = first.gate.clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while first_gate.0.progress.lock().unwrap().verified == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until(|| first_gate.0.progress.lock().unwrap().verified != 0).await;
         first.request_stop();
         first_control.allow_all_test_records();
         first.stop().await.unwrap();
@@ -1031,26 +1064,14 @@ mod resume_tests {
         assert!(first_cache.status().location_proofs().entries > 0);
         let (second, _, second_cache) = launch(None);
         let second_gate = second.gate.clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !second_gate.permits_gc() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until(|| second_gate.permits_gc()).await;
         second.stop().await.unwrap();
         assert_eq!(second_gate.0.progress.lock().unwrap().resumed, saved);
         assert_eq!(second_gate.0.progress.lock().unwrap().verified, 3);
         assert!(second_cache.status().location_proofs().entries > 0);
         let (third, _, third_cache) = launch(None);
         let third_gate = third.gate.clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !third_gate.permits_gc() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until(|| third_gate.permits_gc()).await;
         third.stop().await.unwrap();
         assert_eq!(third_gate.0.progress.lock().unwrap().resumed, 3);
         assert_eq!(

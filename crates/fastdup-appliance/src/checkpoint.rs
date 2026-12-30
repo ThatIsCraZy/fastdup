@@ -83,10 +83,8 @@ fn seqcdc_force_scalar() -> bool {
 mod manifest_planning;
 mod metrics;
 mod write_through;
-pub use write_through::INGEST_PENDING_GATE_BYTES_V1;
+pub use write_through::{INGEST_PENDING_GATE_BYTES_V1, WriteThroughBytes};
 
-#[cfg(test)]
-use manifest_planning::SeqCdcStream;
 pub use manifest_planning::checkpoint_exact_index_profile_v1;
 use manifest_planning::{AdaptiveCommitWriter, load_manifest_cache, plan_checkpoint_manifest};
 pub use metrics::{
@@ -1195,6 +1193,70 @@ impl<X: Clone + StorageIo> fmt::Debug for IndexedManifestReaders<X> {
 }
 
 impl<X: Clone + StorageIo> IndexedManifestReaders<X> {
+    fn recover<C: StorageIo>(
+        containers: &ContainerRepository<C>,
+        indexes: &ExactIndexRunRepository<X>,
+        similarities: Option<&SimilarityIndexRepository<X>>,
+        read_cache: Arc<VerifiedReadCache>,
+    ) -> Result<Self, DurableNamespaceError>
+    where
+        X: Send + Sync + 'static,
+    {
+        let exact_started = Instant::now();
+        let recovered = indexes.pin_recovered_generation().and_then(|active| {
+            if let Some(index) = &active {
+                let retiring = indexes.retiring_containers(index)?;
+                containers.install_retiring_selection_barrier(&retiring);
+            }
+            Ok(active)
+        });
+        let initially_degraded = recovered.is_err();
+        let active = recovered.ok().flatten();
+        eprintln!(
+            "recovery_phase=exact_active state=complete elapsed_ms={} runs={} degraded={}",
+            exact_started.elapsed().as_millis(),
+            active.as_ref().map_or(0, |active| active.run_count()),
+            initially_degraded
+        );
+        let online =
+            similarities.and_then(
+                |repository| match fastdup_store::OnlineSimilarityRepository::open(
+                    repository.clone(),
+                    indexes,
+                ) {
+                    Ok(online) => Some(Arc::new(online)),
+                    Err(error) => {
+                        eprintln!("online Similarity recovery disabled: {error}");
+                        None
+                    }
+                },
+            );
+        let reduction = online
+            .as_ref()
+            .map(|online| Arc::new(PersistentReductionIndex::online(Arc::clone(online))));
+        let similarity = online.map(SimilarityPublicationQueue::start).transpose()?;
+        let profile = active
+            .as_ref()
+            .map_or_else(checkpoint_exact_index_profile_v1, |index| {
+                index.run_set().profile()
+            });
+        let core = Arc::new(ExactPublisherCore {
+            repository: indexes.clone(),
+            profile,
+            degraded: AtomicBool::new(initially_degraded),
+            recent: RwLock::new(BTreeMap::new()),
+            similarity,
+            failed_reduction_guard: Mutex::new(None),
+        });
+        let publisher = ExactPublicationQueue::start(Arc::clone(&core))?;
+        Ok(Self {
+            core,
+            publisher,
+            read_cache,
+            reduction,
+        })
+    }
+
     fn run_count(&self) -> usize {
         self.core
             .repository
@@ -1885,60 +1947,12 @@ where
     where
         X: Clone + Send + Sync + StorageIo + 'static,
     {
-        let read_cache = Arc::new(VerifiedReadCache::new_system()?);
-        let exact_started = Instant::now();
-        let recovered = indexes.pin_recovered_generation().and_then(|active| {
-            if let Some(index) = &active {
-                let retiring = indexes.retiring_containers(index)?;
-                containers.install_retiring_selection_barrier(&retiring);
-            }
-            Ok(active)
-        });
-        let initially_degraded = recovered.is_err();
-        let active = recovered.ok().flatten();
-        eprintln!(
-            "recovery_phase=exact_active state=complete elapsed_ms={} runs={} degraded={}",
-            exact_started.elapsed().as_millis(),
-            active.as_ref().map_or(0, |active| active.run_count()),
-            initially_degraded
-        );
-        let online =
-            similarities.and_then(
-                |repository| match fastdup_store::OnlineSimilarityRepository::open(
-                    repository.clone(),
-                    indexes,
-                ) {
-                    Ok(online) => Some(Arc::new(online)),
-                    Err(error) => {
-                        eprintln!("online Similarity recovery disabled: {error}");
-                        None
-                    }
-                },
-            );
-        let reduction = online
-            .as_ref()
-            .map(|online| Arc::new(PersistentReductionIndex::online(Arc::clone(online))));
-        let similarity = online.map(SimilarityPublicationQueue::start).transpose()?;
-        let profile = active
-            .as_ref()
-            .map_or_else(checkpoint_exact_index_profile_v1, |index| {
-                index.run_set().profile()
-            });
-        let core = Arc::new(ExactPublisherCore {
-            repository: indexes.clone(),
-            profile,
-            degraded: AtomicBool::new(initially_degraded),
-            recent: RwLock::new(BTreeMap::new()),
-            similarity,
-            failed_reduction_guard: Mutex::new(None),
-        });
-        let publisher = ExactPublicationQueue::start(Arc::clone(&core))?;
-        let manifest_readers: Arc<dyn ManifestReaderPolicy<C>> = Arc::new(IndexedManifestReaders {
-            core,
-            publisher,
-            read_cache,
-            reduction,
-        });
+        let manifest_readers = Arc::new(IndexedManifestReaders::recover(
+            &containers,
+            indexes,
+            similarities,
+            Arc::new(VerifiedReadCache::new_system()?),
+        )?);
         Self::open_using(
             config,
             generations,
@@ -2214,21 +2228,16 @@ where
         self.checkpoint_workers
     }
 
+    /// Samples pre-commit publication counters without waiting for any lane.
+    #[must_use]
+    pub fn write_through_bytes(&self) -> WriteThroughBytes {
+        self.write_through.reduction_bytes()
+    }
+
     /// Returns bounded live state of the pre-commit SeqCDC/Container pipeline.
     #[must_use]
     pub fn write_through_status(&self) -> WriteThroughStatus {
         self.write_through.status()
-    }
-
-    /// Opens the checkpoint staging escape hatch for currently queued writes.
-    ///
-    /// Callers may use this only after mutation admission is closed for a
-    /// transient checkpoint condition. Already queued Ingest bytes are part of
-    /// the write-through queue budget and may then move into the pending Lane
-    /// region, preventing a frozen commit cut from waiting on staging bytes that
-    /// only that same commit can release.
-    pub fn force_checkpoint_staging_gate(&self) {
-        self.write_through.force_checkpoint_staging_gate();
     }
 
     /// Clears the staging escape hatch after checkpoint absorption or another
@@ -2321,15 +2330,6 @@ where
         let mut result = self.checkpoint_timings.snapshots();
         result.extend(self.manifest_readers.publication_timings());
         result
-    }
-
-    /// Returns whether a checkpoint currently owns the serialization lock.
-    ///
-    /// The result is transient. Callers may use it only to avoid admitting new
-    /// maintenance work; it never replaces a lock or a durable state decision.
-    #[must_use]
-    pub fn checkpoint_lock_is_held(&self) -> bool {
-        self.checkpoint_lock.try_lock().is_err()
     }
 
     /// Commits the same durable prefix as [`Self::checkpoint`] and returns

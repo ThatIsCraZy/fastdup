@@ -207,33 +207,12 @@ impl SealedContainer {
         )
     }
 
-    /// Encodes bounded regions using Zstd only when the complete encoded
-    /// record saves at least 4 KiB and 3% versus independent RAW records.
-    ///
-    /// The comparison includes record headers, Chunk Tables, and record
-    /// alignment. Recovery Index cost is identical per logical Chunk in both
-    /// alternatives. Incompressible regions remain independently decodable
-    /// RAW records.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same region, codec, arithmetic, and Container layout errors
-    /// as [`Self::encode_zstd_regions`].
-    pub fn encode_adaptive_regions(
-        container_id: ContainerId,
-        container_generation: u64,
-        regions: &[&[&[u8]]],
-    ) -> Result<Vec<u8>, FormatError> {
-        Self::encode_adaptive_regions_parallel(
-            container_id,
-            container_generation,
-            regions,
-            NonZeroUsize::MIN,
-        )
-    }
-
     /// Encodes independent Compression Regions on a bounded number of scoped
     /// workers, then merges their results in original region order.
+    ///
+    /// Zstd must save at least 4 KiB and 3% over independent RAW records,
+    /// including headers, Chunk Tables and record alignment. The Recovery
+    /// Index cost is identical for both representations.
     ///
     /// Workers own disjoint input ordinals and private output vectors, avoiding
     /// shared hot counters and cache-line contention. Runtime scheduling never
@@ -242,8 +221,7 @@ impl SealedContainer {
     ///
     /// # Errors
     ///
-    /// Returns the same region, codec, arithmetic, allocation, and Container
-    /// layout errors as [`Self::encode_adaptive_regions`].
+    /// Returns region, codec, arithmetic, allocation, or Container layout errors.
     ///
     /// # Panics
     ///
@@ -448,48 +426,6 @@ impl SealedContainer {
         )
     }
 
-    /// Encodes an ordered mixture of borrowed and already-materialized
-    /// prehashed regions. Fragmented Chunks can avoid a second join while
-    /// ordinary contiguous Chunks retain their low-memory borrowed path.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as
-    /// [`Self::encode_prehashed_adaptive_regions_parallel`].
-    pub fn encode_mixed_prehashed_adaptive_regions_parallel_profiled_with_gate(
-        container_id: ContainerId,
-        container_generation: u64,
-        regions: &[PrehashedAdaptiveRegion<'_>],
-        workers: NonZeroUsize,
-        gate: IncompressibilityGatePolicy,
-    ) -> Result<AdaptiveContainerEncoding, FormatError> {
-        let inputs = regions
-            .iter()
-            .map(|region| match *region {
-                PrehashedAdaptiveRegion::Borrowed(chunks) => AdaptiveRegionInput {
-                    chunks,
-                    decoded: None,
-                },
-                PrehashedAdaptiveRegion::Contiguous(region) => AdaptiveRegionInput {
-                    chunks: region.chunks,
-                    decoded: Some(region.decoded),
-                },
-            })
-            .collect::<Vec<_>>();
-        Self::encode_adaptive_region_inputs_parallel_profiled_with_gate(
-            container_id,
-            container_generation,
-            &inputs,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            workers,
-            gate,
-            None,
-            &|_| {},
-        )
-    }
-
     /// Encodes prehashed partial Records together with byte-for-byte copied
     /// independent Records from verified Container images.
     ///
@@ -555,44 +491,10 @@ impl SealedContainer {
         Ok(PreparedIndependentRecord { bytes })
     }
 
-    /// Encodes independent adaptive regions together with prepared Depth-1
-    /// dependent records in one Container image.
-    ///
-    /// Prefix frames are consumed and copied only once, directly into the
-    /// final Container image. Their target identities are prior writer
-    /// evidence; ordinary reads, recovery, and scrub independently decode and
-    /// rehash every target.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same bounded layout, codec, allocation, and worker errors
-    /// as [`Self::encode_mixed_prehashed_adaptive_regions_parallel_profiled_with_gate`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_mixed_prehashed_reduction_parallel_profiled_with_gate(
-        container_id: ContainerId,
-        container_generation: u64,
-        regions: &[PrehashedAdaptiveRegion<'_>],
-        independent: Vec<PreparedIndependentRecord>,
-        dependents: Vec<PreparedDependentRecord>,
-        workers: NonZeroUsize,
-        gate: IncompressibilityGatePolicy,
-        chunk_order: Option<&[ChunkId]>,
-    ) -> Result<AdaptiveContainerEncoding, FormatError> {
-        Self::encode_mixed_prehashed_reduction_with_worker_retirement(
-            container_id,
-            container_generation,
-            regions,
-            independent,
-            dependents,
-            workers,
-            gate,
-            chunk_order,
-            &|_| {},
-        )
-    }
-
-    /// Encodes regions and retires each worker at its CPU boundary, before
-    /// serial Container assembly. The callback also runs on worker failure.
+    /// Combines borrowed or contiguous prehashed regions with prepared
+    /// independent and Depth-1 dependent records. Prefix frames are copied
+    /// once into the final image. Each worker retires before serial assembly,
+    /// even if the worker fails.
     ///
     /// # Errors
     /// Returns the same format and allocation failures as the ordinary encoder.

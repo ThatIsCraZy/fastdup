@@ -302,43 +302,34 @@ ordering and zeroing rule above.
 
 ## Lifecycle and durability protocol
 
-`BUILDING`, `SEALED`, and `PUBLISHED` are storage lifecycle states, not three
-mutable values in an immutable published file. `BUILDING` and `SEALED` are
-encoded in the temporary file's header; `PUBLISHED` means that a `SEALED` file
-has a durable directory entry in the container-publish namespace.
+`BUILDING` and `SEALED` remain valid header states. Only a `SEALED` image
+may have a published name. Readers ignore every temporary name, including
+an incomplete write whose first sector already contains a `SEALED` header.
 
-The writer performs these steps in order:
+The normal writer owns the entire immutable image and its Location evidence.
 
-1. Create a new non-replacing temporary file in the same directory as its final
-   name. Assign a fresh random Container ID and the next nonzero Container
-   Generation. Write a zero-reserved `BUILDING` header.
-2. Write complete Encoding Records. Calculate each Record CRC only after its
-   header, table, payload, and zero padding are final.
-3. Construct the complete sorted Recovery Index from the records and calculate
-   the Index CRC. Retain the Locations derived from those same record tables as
-   writer publication evidence.
-4. Calculate final offsets and length with checked arithmetic. Construct the
-   zero gap and footer, compute the structural commitment using the defined
-   field sequence, and finalize the Footer CRC. The on-disk header remains
-   `BUILDING` during these writes.
-5. Write the complete record/index/footer body, then write the final `SEALED`
-   header last. Reassert the already known exact file length; on XFS this also
-   releases speculative unwritten allocation beyond EOF.
-6. Trust the Chunk IDs, Record CRCs, Recovery Index, Locations, and
-   structural commitment produced in steps 2 through 4. Do not decode or hash
-   the retained image again. Read back the exact stored length plus the 4 KiB
-   Header, one 4 KiB block aligned at the physical midpoint, and the 4 KiB
-   Footer. Each sample must equal the writer image. This sampled check does not
-   prove equality for unsampled stored payload bytes. Readers, recovery,
-   rebuild, scrub, and publishers without writer evidence must read and verify
-   the affected Container independently.
-7. `fsync` the container file. Only now is it `SEALED`.
-8. Atomically rename it, without replacement, from its temporary name to its
-   published name in the same directory, then `fsync` that directory. Only now
-   is it `PUBLISHED`.
-9. Only after publication may immutable metadata and a later Commit Record
-   refer to a Location in this container. Data publication precedes metadata
-   synchronization, which precedes Commit-WAL synchronization.
+1. Assign a fresh random Container ID and the next reserved nonzero Container
+   Generation. Encode each complete Record and finalize its CRC over the
+   header, table, payload and zero padding.
+2. Construct the sorted Recovery Index and compute its CRC. Retain the
+   Locations derived from those same record tables as publication evidence.
+3. Compute checked offsets, the final length and zero gap. Finish the sealed
+   Header, structural commitment and Footer CRC. Pair the image identity,
+   generation and length with the writer evidence.
+4. Create a non-replacing temporary file in the final directory. Write the
+   entire sealed image in order. Complete short writes before proceeding and
+   ensure the exact physical length. The direct publisher truncates speculative
+   XFS allocation beyond EOF.
+5. Sync the file, atomically rename without replacement, then sync the
+   directory. Concurrent renames can share the directory sync. Only then may
+   a Metadata Object or Commit Record refer to the published Locations.
+
+Publication uses the writer evidence without sampling stored payload blocks.
+A device reporting success for damaged or misdirected writes may therefore
+defer detection until a read, recovery or scrub. Independent verification
+still pairs the durable identity and checks the corresponding checksums and
+logical Chunk IDs. Resuming a prior publication and authorizing deletion of a
+GC source require independent proof from storage.
 
 An expected allocation, write, sync, or rename failure aborts publication and
 is returned as an operational error; it is not an assertion. A target-name or
@@ -404,12 +395,12 @@ The required paired checks are:
 | Invariant | Writer boundary | Reader/recovery boundary | Offline scrub / fault case |
 | --- | --- | --- | --- |
 | offsets and lengths do not overflow or escape the file | checked before every write | checked before every allocation/read/seek | mutate each length and boundary bit; expect VERIFY, never panic or OOM |
-| only complete sealed files can be published | writer-produced evidence, exact length and three storage samples, file `fsync`, rename, directory `fsync` | reject `BUILDING`, bad/missing footer, and unpublished paths | crash after every write/sync/rename; accept only the outcomes listed above |
+| only complete sealed files can be published | writer-produced evidence, complete sealed image, exact length, file `fsync`, rename, directory `fsync` | reject `BUILDING`, bad/missing footer, and unpublished paths | crash after every write/sync/rename; accept only the outcomes listed above |
 | Record CRC covers exactly stored bytes | compute after all record bytes are final | recompute before decode | flip header, table, payload, and padding bytes independently |
 | Chunk ID identifies exact decoded bytes | compute once from the immutable input chunk and carry it through encoding | recompute after RAW copy or Zstd decode before returning bytes | rehash every decoded slice; a mismatch quarantines that Location |
 | Recovery Index is a complete, sorted bijection | build the Index and publication Locations from the same final record tables | resolve and compare every entry with its record/table | delete, duplicate, reorder, or redirect one entry; expect VERIFY |
 | header/footer describe the same immutable object | emit duplicate values from one construction state | compare every duplicate after both block CRCs pass | corrupt each copy independently; do not choose one copy as canonical |
-| the footer binds immutable structure without rescanning payload | hash Header, record metadata, Recovery Index, and Footer once; compare Header, midpoint block, and Footer with storage | recompute the structural commitment and independently validate every Record CRC and decoded Chunk ID | mutate committed metadata and expect a commitment failure; mutate payload and expect Record CRC or Chunk-ID failure |
+| the footer binds immutable structure without rescanning payload | hash Header, record metadata, Recovery Index, and Footer once during sealing | recompute the structural commitment and independently validate every Record CRC and decoded Chunk ID | mutate committed metadata and expect a commitment failure; mutate payload and expect Record CRC or Chunk-ID failure |
 | one Chunk ID never has two logical lengths | check entries while sorting | reject an in-container mismatch during index validation | cross-container scrub reports the same mismatch as Corruption |
 
 Persistent-integrity failures are `VERIFY` failures: the smallest isolatable

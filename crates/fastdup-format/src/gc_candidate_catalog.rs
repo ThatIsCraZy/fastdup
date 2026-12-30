@@ -88,21 +88,6 @@ impl GcRecordLivenessEstimate {
             partial_bytes,
         })
     }
-
-    #[must_use]
-    pub const fn dead_bytes(self) -> u32 {
-        self.dead_bytes
-    }
-
-    #[must_use]
-    pub const fn wholly_live_bytes(self) -> u32 {
-        self.wholly_live_bytes
-    }
-
-    #[must_use]
-    pub const fn partial_bytes(self) -> u32 {
-        self.partial_bytes
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,16 +103,6 @@ impl GcDependencyEstimate {
             live_independent_bases,
             incoming_base_fanout,
         }
-    }
-
-    #[must_use]
-    pub const fn live_independent_bases(self) -> u32 {
-        self.live_independent_bases
-    }
-
-    #[must_use]
-    pub const fn incoming_base_fanout(self) -> u32 {
-        self.incoming_base_fanout
     }
 }
 
@@ -163,26 +138,6 @@ impl GcCandidateLivenessEstimate {
             records,
             dependencies,
         })
-    }
-
-    #[must_use]
-    pub const fn reachable_target_count(self) -> u32 {
-        self.reachable_target_count
-    }
-
-    #[must_use]
-    pub const fn estimated_encoded_coverage(self) -> u64 {
-        self.estimated_encoded_coverage
-    }
-
-    #[must_use]
-    pub const fn records(self) -> GcRecordLivenessEstimate {
-        self.records
-    }
-
-    #[must_use]
-    pub const fn dependencies(self) -> Option<GcDependencyEstimate> {
-        self.dependencies
     }
 }
 
@@ -550,11 +505,6 @@ impl GcCandidateCatalogDescriptor {
     #[must_use]
     pub const fn file_length(self) -> u64 {
         self.file_length
-    }
-
-    #[must_use]
-    pub const fn catalog_hash(self) -> [u8; 32] {
-        self.catalog_hash
     }
 
     #[must_use]

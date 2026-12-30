@@ -256,7 +256,7 @@ mod tests {
                     true
                 }
                 _ => match args.get(if args[0] == TIMEOUT { 5 } else { 0 }) {
-                    Some(&"systemctl") | Some(&SYSTEMCTL) => {
+                    Some(&"systemctl" | &SYSTEMCTL) => {
                         match args.get(if args[0] == TIMEOUT { 6 } else { 1 }) {
                             Some(&"is-enabled") => self.enabled,
                             Some(&"is-active") => *self.active.borrow(),

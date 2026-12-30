@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use fastdup_testkit::generate_structured_corpus;
 
@@ -11,21 +11,11 @@ const EXPECTED_FILES: [&str; 6] = [
     "inventory-v3.xml",
 ];
 
-fn test_root(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".artifacts/tests")
-        .join(format!("{name}-{}", std::process::id()))
-}
-
 #[test]
 fn structured_corpus_is_deterministic_validly_framed_and_bounded() {
-    let first = test_root("structured-corpus-a");
-    let second = test_root("structured-corpus-b");
+    let first = tempfile::tempdir().expect("create first corpus directory");
+    let second = tempfile::tempdir().expect("create second corpus directory");
     for root in [&first, &second] {
-        if root.exists() {
-            std::fs::remove_dir_all(root).expect("remove only this test's prior artifact");
-        }
         generate_structured_corpus(root).expect("generate deterministic structured fixtures");
     }
 
@@ -43,13 +33,13 @@ fn structured_corpus_is_deterministic_validly_framed_and_bounded() {
     assert_eq!(names, EXPECTED_FILES);
 
     for name in EXPECTED_FILES {
-        let first_bytes = std::fs::read(first.join(name)).expect("read first fixture");
-        let second_bytes = std::fs::read(second.join(name)).expect("read second fixture");
+        let first_bytes = std::fs::read(first.path().join(name)).expect("read first fixture");
+        let second_bytes = std::fs::read(second.path().join(name)).expect("read second fixture");
         assert_eq!(
             first_bytes, second_bytes,
             "fixture {name} is not deterministic"
         );
-        assert!(!first_bytes.is_empty());
+        assert_ne!(first_bytes, [] as [u8; 0]);
         assert!(
             first_bytes.len() <= 800 * 1_024,
             "fixture {name} is too large"

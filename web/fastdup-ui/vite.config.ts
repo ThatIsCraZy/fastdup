@@ -9,6 +9,9 @@ export default defineConfig({
     proxy: { "/api": "http://127.0.0.1:8444" },
   },
   test: {
+    // Reuse workers across files while keeping each jsdom context isolated.
+    pool: "vmThreads",
+    maxWorkers: 3,
     environment: "jsdom",
     setupFiles: ["./src/test-setup.ts"],
   },

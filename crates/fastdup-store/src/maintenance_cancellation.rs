@@ -50,11 +50,6 @@ impl MaintenanceCancellation {
     }
 
     #[must_use]
-    pub fn is_contention(&self) -> bool {
-        self.0.load(Ordering::Acquire) & CONTENTION != 0
-    }
-
-    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }

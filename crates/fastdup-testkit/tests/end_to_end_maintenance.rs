@@ -10,8 +10,9 @@ use fastdup_store::{
     ContainerRepository, DataPoolUsage, ExactIndexRunRepository, ExactIndexStoreError,
     GcCandidateCatalogRepository, GcCandidateSelectionMode, GenerationRepository, MaintenanceError,
     MaintenanceExecutionMode, MaintenancePriority, MaintenanceRepository, MetadataGcExactReason,
-    MetadataGcMarkMode, OnlineGcCycleOutcome, OnlineGcRunMode, RecoveryCheckpointRepository,
-    SimilarityIndexRepository, StorageIo, StoreError, SuccessorPredecessor,
+    MetadataGcMarkMode, OnlineGcCycleOutcome, OnlineGcRunMode, ReadIntent, ReadIntentScope,
+    RecoveryCheckpointRepository, SimilarityIndexRepository, StorageIo, StoreError,
+    SuccessorPredecessor,
 };
 use fastdup_testkit::{MemoryStorageIo, PausedStorageIo, StorageOperation};
 use std::time::Duration;
@@ -696,6 +697,8 @@ fn every_metadata_mark_catalog_publication_fault_retries_from_durable_authority(
         MaintenanceRepository::new(generations, containers, indexes, profile)
     }
 
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_metadata = MemoryStorageIo::new();
     let probe = fixture(probe_metadata.clone());
     let baseline = probe_metadata.operation_count();
@@ -707,13 +710,9 @@ fn every_metadata_mark_catalog_publication_fault_retries_from_durable_authority(
 
     for fail_after_effect in [false, true] {
         for relative in 0..publication_operations {
-            let absolute = baseline + relative;
-            let metadata = if fail_after_effect {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+            let metadata = MemoryStorageIo::new();
             let maintenance = fixture(metadata.clone());
+            metadata.arm_failpoint(fail_after_effect, metadata.operation_count() + relative);
             assert!(
                 maintenance.garbage_collect_metadata().is_err(),
                 "fault point {relative} must interrupt the first exact catalog publication"
@@ -786,6 +785,8 @@ fn every_metadata_mark_delta_publication_fault_retries_without_exact_rebuild() {
         maintenance
     }
 
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_metadata = MemoryStorageIo::new();
     let probe = fixture(probe_metadata.clone());
     let baseline = probe_metadata.operation_count();
@@ -797,13 +798,9 @@ fn every_metadata_mark_delta_publication_fault_retries_without_exact_rebuild() {
 
     for fail_after_effect in [false, true] {
         for relative in 0..publication_operations {
-            let absolute = baseline + relative;
-            let metadata = if fail_after_effect {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
-            let maintenance = fixture(metadata);
+            let metadata = MemoryStorageIo::new();
+            let maintenance = fixture(metadata.clone());
+            metadata.arm_failpoint(fail_after_effect, metadata.operation_count() + relative);
             assert!(
                 maintenance.garbage_collect_metadata().is_err(),
                 "fault point {relative} must interrupt additive delta publication"
@@ -966,17 +963,33 @@ fn metadata_mark_catalog_compaction_faults_publish_only_absence_or_one_complete_
         (retirement_position, "old-run retirement"),
         (sync_position, "final directory sync"),
     ] {
+        // The probe can miss cached metadata that the replay hits, or vice
+        // versa. Select the same publication step independently of those reads.
+        let operation = window[relative];
+        let skip = window[..relative]
+            .iter()
+            .filter(|&&kind| kind == operation)
+            .count();
         for fail_after_effect in [false, true] {
             let metadata = MemoryStorageIo::new();
             let (maintenance, _first_proof) = metadata_mark_catalog_chain_limit_fixture(&metadata);
             let old_names = metadata_mark_catalog_run_names(&metadata);
             assert_eq!(old_names.len(), 33);
 
-            metadata.arm_failpoint(fail_after_effect, metadata.operation_count() + relative);
-            let message = format!(
-                "fault {relative} at {phase} must interrupt chain-limit Metadata catalog compaction"
+            let start = metadata.operation_count();
+            metadata.arm_operation_failpoint(fail_after_effect, operation, skip);
+            assert!(
+                maintenance.garbage_collect_metadata().is_err(),
+                "fault at {phase} must interrupt chain-limit Metadata catalog compaction"
             );
-            assert!(maintenance.garbage_collect_metadata().is_err(), "{message}");
+            let attempted = metadata.operations();
+            let replay = &attempted[start..];
+            assert_eq!(replay.last(), Some(&operation), "fault phase {phase}");
+            assert_eq!(
+                replay.iter().filter(|&&kind| kind == operation).count(),
+                skip + 1,
+                "fault occurrence at {phase}"
+            );
             metadata.clear_faults();
             metadata.crash();
 
@@ -1719,29 +1732,24 @@ fn every_metadata_gc_delete_fault_recovers_a_complete_live_graph() {
     let destructive = probe_metadata.operations()[baseline..]
         .iter()
         .copied()
-        .enumerate()
-        .filter(|(_, operation)| {
+        .filter(|op| {
             matches!(
-                operation,
+                op,
                 StorageOperation::RemoveFile | StorageOperation::SyncRoot
             )
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        destructive.len(),
-        2,
+        destructive,
+        [StorageOperation::RemoveFile, StorageOperation::SyncRoot],
         "one orphan requires one unlink and one directory durability point"
     );
 
     for fail_after_effect in [false, true] {
-        for (relative, _) in &destructive {
-            let absolute = baseline + relative;
-            let metadata = if fail_after_effect {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+        for &operation in &destructive {
+            let metadata = MemoryStorageIo::new();
             let maintenance = fixture(metadata.clone());
+            metadata.arm_operation_failpoint(fail_after_effect, operation, 0);
             assert!(maintenance.garbage_collect_metadata().is_err());
             metadata.crash();
             maintenance
@@ -2242,6 +2250,8 @@ fn scrub_gc_merges_two_partially_live_containers_without_rewriting_manifests() {
 
 #[test]
 fn every_mixed_container_gc_data_fault_preserves_complete_live_coverage() {
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_data = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
         seeded_mixed_repositories_using(MemoryStorageIo::new(), probe_data.clone());
@@ -2261,12 +2271,7 @@ fn every_mixed_container_gc_data_fault_preserves_complete_live_coverage() {
 
     for relative in 0..operation_count {
         for fail_after in [false, true] {
-            let absolute = baseline + relative;
-            let data = if fail_after {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+            let data = MemoryStorageIo::new();
             let (generations, containers, indexes, profile) =
                 seeded_mixed_repositories_using(MemoryStorageIo::new(), data.clone());
             let inspect = containers.clone();
@@ -2274,6 +2279,7 @@ fn every_mixed_container_gc_data_fault_preserves_complete_live_coverage() {
             let plan = maintenance
                 .scrub_for_gc(DataPoolUsage::new(50, 100).expect("worked pool usage is valid"))
                 .expect("fault case scrub succeeds before compaction");
+            data.arm_failpoint(fail_after, data.operation_count() + relative);
             assert!(
                 maintenance.garbage_collect(plan).is_err(),
                 "configured data fault at relative position {relative}, fail_after={fail_after} must be observed"
@@ -2302,32 +2308,17 @@ fn every_mixed_container_gc_data_fault_preserves_complete_live_coverage() {
 
 #[test]
 fn mixed_container_gc_retry_resumes_a_durable_replacement_temporary() {
-    let probe_data = MemoryStorageIo::new();
+    let data = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
-        seeded_mixed_repositories_using(MemoryStorageIo::new(), probe_data.clone());
-    let probe = MaintenanceRepository::new(generations, containers, indexes, profile);
-    let plan = probe
-        .scrub_for_gc(DataPoolUsage::new(50, 100).expect("worked pool usage is valid"))
-        .expect("probe scrub succeeds");
-    let baseline = probe_data.operation_count();
-    probe
-        .garbage_collect(plan)
-        .expect("probe compaction succeeds");
-    let operations = probe_data.operations();
-    let replacement_sync = operations[baseline..]
-        .iter()
-        .position(|operation| *operation == StorageOperation::SyncFile)
-        .expect("replacement publication synchronizes its file");
-
-    let data = MemoryStorageIo::with_fail_after(baseline + replacement_sync);
-    let (generations, containers, indexes, profile) =
-        seeded_mixed_repositories_using(MemoryStorageIo::new(), data);
+        seeded_mixed_repositories_using(MemoryStorageIo::new(), data.clone());
     let inspect = containers.clone();
     let maintenance = MaintenanceRepository::new(generations, containers, indexes, profile);
     let first = maintenance
         .scrub_for_gc(DataPoolUsage::new(50, 100).expect("worked pool usage is valid"))
         .expect("first scrub succeeds");
+    data.arm_operation_failpoint(true, StorageOperation::SyncFile, 0);
     assert!(maintenance.garbage_collect(first).is_err());
+    assert_eq!(data.operations().last(), Some(&StorageOperation::SyncFile));
 
     let retry = maintenance
         .scrub_for_gc(DataPoolUsage::new(50, 100).expect("worked pool usage is valid"))
@@ -2463,12 +2454,14 @@ fn metadata_liveness_delta_updates_catalog_and_local_proof_compacts_without_scru
     assert_eq!(proof.reachable_victim_chunks(), 2);
     assert!(proof.replacement_upper_bound() < proof.victim_bytes());
     let proof_operations = &data.operations()[baseline..];
+    let mut reads = data.whole_reads_since(baseline);
+    reads.sort_unstable();
     assert_eq!(
-        proof_operations
-            .iter()
-            .filter(|operation| **operation == StorageOperation::Read)
-            .count(),
-        2,
+        reads,
+        [
+            format!("{}.fdc", "83".repeat(16)),
+            format!("{}.fdc", "88".repeat(16))
+        ],
         "proof reads only the two selected victim Containers"
     );
     assert_eq!(
@@ -3160,11 +3153,11 @@ fn recovered_online_gc_finalizer_is_idempotent_after_durable_partial_unlink() {
         .recover_active_generation()
         .expect("recover finalized Exact generation")
         .expect("finalized Exact generation exists");
-    assert!(
+    assert_eq!(
         restarted_indexes
             .retiring_entries(&active)
-            .expect("read effective transitions")
-            .is_empty()
+            .expect("read effective transitions"),
+        []
     );
     assert_eq!(
         restarted
@@ -3176,24 +3169,12 @@ fn recovered_online_gc_finalizer_is_idempotent_after_durable_partial_unlink() {
 
 #[test]
 fn recovered_online_gc_retries_after_crash_during_unlink_batch() {
-    let control_data = MemoryStorageIo::new();
-    let (control, _containers, _indexes) =
-        recoverable_retiring_fixture(MemoryStorageIo::new(), control_data.clone());
-    let control_baseline = control_data.operation_count();
-    control
-        .finalize_recovered_online_gc()
-        .expect("control finalizer succeeds");
-    let first_remove = control_data.operations()[control_baseline..]
-        .iter()
-        .position(|operation| *operation == StorageOperation::RemoveFile)
-        .and_then(|relative| control_baseline.checked_add(relative))
-        .expect("control finalizer unlinks at least one victim");
-
     let metadata = MemoryStorageIo::new();
-    let data = MemoryStorageIo::with_fail_after(first_remove);
+    let data = MemoryStorageIo::new();
     let restart_metadata = metadata.clone();
     let restart_data = data.clone();
     let (maintenance, _containers, _indexes) = recoverable_retiring_fixture(metadata, data.clone());
+    data.arm_operation_failpoint(true, StorageOperation::RemoveFile, 0);
     assert!(matches!(
         maintenance.finalize_recovered_online_gc(),
         Err(MaintenanceError::Store(StoreError::Io(_)))
@@ -3218,11 +3199,11 @@ fn recovered_online_gc_retries_after_crash_during_unlink_batch() {
         .recover_active_generation()
         .expect("recover retry result")
         .expect("retry publishes an Exact generation");
-    assert!(
+    assert_eq!(
         restarted_indexes
             .retiring_entries(&active)
-            .expect("read retry transitions")
-            .is_empty()
+            .expect("read retry transitions"),
+        []
     );
 }
 
@@ -3875,11 +3856,10 @@ fn every_gc_delete_fault_keeps_the_live_graph_and_post_crash_scrub_valid() {
     let baseline = probe_data.operation_count();
     probe.garbage_collect(plan).expect("probe GC succeeds");
     let operations = probe_data.operations();
-    let fault_positions: Vec<_> = operations[baseline..]
+    let destructive: Vec<_> = operations[baseline..]
         .iter()
         .copied()
-        .enumerate()
-        .filter(|(_, operation)| {
+        .filter(|operation| {
             matches!(
                 operation,
                 StorageOperation::RemoveFile | StorageOperation::SyncRoot
@@ -3887,19 +3867,14 @@ fn every_gc_delete_fault_keeps_the_live_graph_and_post_crash_scrub_valid() {
         })
         .collect();
     assert_eq!(
-        fault_positions.len(),
-        2,
+        destructive,
+        [StorageOperation::RemoveFile, StorageOperation::SyncRoot],
         "GC has one exact unlink and one directory durability point"
     );
 
-    for (relative, operation) in fault_positions {
+    for operation in destructive {
         for fail_after in [false, true] {
-            let absolute = baseline + relative;
-            let data = if fail_after {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+            let data = MemoryStorageIo::new();
             let metadata = MemoryStorageIo::new();
             let (generations, containers, indexes, profile) =
                 seeded_repositories_using(metadata, data.clone());
@@ -3915,6 +3890,7 @@ fn every_gc_delete_fault_keeps_the_live_graph_and_post_crash_scrub_valid() {
             let plan = maintenance
                 .scrub_for_gc(DataPoolUsage::new(10, 100).expect("worked pool usage is valid"))
                 .expect("fault case scrub succeeds before deletion");
+            data.arm_operation_failpoint(fail_after, operation, 0);
             assert!(
                 maintenance.garbage_collect(plan).is_err(),
                 "configured {operation:?} fault must be observed"
@@ -4133,6 +4109,8 @@ fn paired_rebuild_skips_orphan_similarity_partition_generations() {
 
 #[test]
 fn every_paired_rebuild_fault_exposes_only_a_bound_similarity_family() {
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_metadata = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
         seeded_repositories_using(probe_metadata.clone(), MemoryStorageIo::new());
@@ -4146,17 +4124,13 @@ fn every_paired_rebuild_fault_exposes_only_a_bound_similarity_family() {
 
     for (relative, operation) in operations.iter().copied().enumerate() {
         for fail_after in [false, true] {
-            let absolute = baseline + relative;
-            let metadata = if fail_after {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+            let metadata = MemoryStorageIo::new();
             let (generations, containers, indexes, profile) =
                 seeded_repositories_using(metadata.clone(), MemoryStorageIo::new());
             let similarities = SimilarityIndexRepository::new(metadata.clone());
             let maintenance =
                 MaintenanceRepository::new(generations, containers, indexes.clone(), profile);
+            metadata.arm_failpoint(fail_after, metadata.operation_count() + relative);
             let outcome = maintenance.rebuild_pool_indexes(&similarities);
             metadata.crash();
 
@@ -4196,6 +4170,8 @@ fn every_paired_rebuild_fault_exposes_only_a_bound_similarity_family() {
 
 #[test]
 fn replacement_fault_never_selects_the_old_similarity_for_the_new_exact_set() {
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_metadata = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
         seeded_repositories_using(probe_metadata.clone(), MemoryStorageIo::new());
@@ -4212,12 +4188,7 @@ fn replacement_fault_never_selects_the_old_similarity_for_the_new_exact_set() {
 
     for (relative, operation) in operations.iter().copied().enumerate() {
         for fail_after in [false, true] {
-            let absolute = second_baseline + relative;
-            let metadata = if fail_after {
-                MemoryStorageIo::with_fail_after(absolute)
-            } else {
-                MemoryStorageIo::with_fail_before(absolute)
-            };
+            let metadata = MemoryStorageIo::new();
             let (generations, containers, indexes, profile) =
                 seeded_repositories_using(metadata.clone(), MemoryStorageIo::new());
             let similarities = SimilarityIndexRepository::new(metadata.clone());
@@ -4226,6 +4197,7 @@ fn replacement_fault_never_selects_the_old_similarity_for_the_new_exact_set() {
             maintenance
                 .rebuild_pool_indexes(&similarities)
                 .expect("fault is positioned in the replacement rebuild");
+            metadata.arm_failpoint(fail_after, metadata.operation_count() + relative);
             let outcome = maintenance.rebuild_pool_indexes(&similarities);
             metadata.crash();
 
@@ -4422,22 +4394,11 @@ fn rebuild_streams_many_containers_through_bounded_fanin_compaction() {
 
 #[test]
 fn retry_after_orphaned_run_allocates_a_fresh_run_generation() {
-    let probe_metadata = MemoryStorageIo::new();
-    let (generations, containers, indexes, profile) =
-        seeded_repositories_using(probe_metadata.clone(), MemoryStorageIo::new());
-    let probe = MaintenanceRepository::new(generations, containers, indexes, profile);
-    let baseline = probe_metadata.operation_count();
-    probe.rebuild_exact_index().expect("probe rebuild succeeds");
-    let operations = probe_metadata.operations()[baseline..].to_vec();
-    let run_publish_sync = operations
-        .iter()
-        .position(|operation| *operation == StorageOperation::SyncRoot)
-        .expect("Run publication contains a directory sync");
-
-    let metadata = MemoryStorageIo::with_fail_after(baseline + run_publish_sync);
+    let metadata = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
         seeded_repositories_using(metadata.clone(), MemoryStorageIo::new());
     let maintenance = MaintenanceRepository::new(generations, containers, indexes.clone(), profile);
+    metadata.arm_operation_failpoint(true, StorageOperation::SyncRoot, 0);
     assert!(maintenance.rebuild_exact_index().is_err());
     metadata.crash();
     assert!(
@@ -4468,6 +4429,8 @@ fn retry_after_orphaned_run_allocates_a_fresh_run_generation() {
 
 #[test]
 fn every_rebuild_metadata_fault_recovers_only_no_index_or_the_complete_new_index() {
+    // Probe and replay every I/O boundary regardless of shared cache pressure.
+    let _independent = ReadIntentScope::enter(ReadIntent::Independent);
     let probe_metadata = MemoryStorageIo::new();
     let probe_data = MemoryStorageIo::new();
     let (generations, containers, indexes, profile) =
@@ -4479,13 +4442,13 @@ fn every_rebuild_metadata_fault_recovers_only_no_index_or_the_complete_new_index
     assert_eq!(operations.last(), Some(&StorageOperation::SyncFile));
 
     for (relative, operation) in operations.iter().copied().enumerate() {
-        let absolute = baseline + relative;
-        let metadata = MemoryStorageIo::with_fail_before(absolute);
+        let metadata = MemoryStorageIo::new();
         let data = MemoryStorageIo::new();
         let (generations, containers, indexes, profile) =
             seeded_repositories_using(metadata.clone(), data);
         let maintenance =
             MaintenanceRepository::new(generations, containers.clone(), indexes.clone(), profile);
+        metadata.arm_failpoint(false, metadata.operation_count() + relative);
         let outcome = maintenance.rebuild_exact_index();
         metadata.crash();
         let active = indexes
@@ -4507,12 +4470,13 @@ fn every_rebuild_metadata_fault_recovers_only_no_index_or_the_complete_new_index
             );
         }
 
-        let metadata = MemoryStorageIo::with_fail_after(absolute);
+        let metadata = MemoryStorageIo::new();
         let data = MemoryStorageIo::new();
         let (generations, containers, indexes, profile) =
             seeded_repositories_using(metadata.clone(), data);
         let maintenance =
             MaintenanceRepository::new(generations, containers.clone(), indexes.clone(), profile);
+        metadata.arm_failpoint(true, metadata.operation_count() + relative);
         let outcome = maintenance.rebuild_exact_index();
         metadata.crash();
         let active = indexes

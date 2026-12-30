@@ -63,11 +63,6 @@ impl RecoveryCheckpointLink {
     pub const fn file_length(self) -> u64 {
         self.file_length
     }
-
-    #[must_use]
-    pub const fn body_hash(self) -> [u8; 32] {
-        self.body_hash
-    }
 }
 
 /// Position of one checkpoint file in its chain.
@@ -220,11 +215,6 @@ impl RecoveryCheckpointDescriptor {
     #[must_use]
     pub const fn chain_payload_bytes(self) -> u64 {
         self.body.chain_payload_bytes
-    }
-
-    #[must_use]
-    pub const fn chain(self) -> RecoveryCheckpointChain {
-        self.chain
     }
 
     #[must_use]
@@ -616,7 +606,10 @@ pub fn decode_recovery_checkpoint_table(
         .map_err(|_| RecoveryCheckpointFormatError::ArithmeticOverflow)?;
     let mut cursor = RECOVERY_CHECKPOINT_PAYLOAD_OFFSET;
     let mut previous: Option<MetadataObjectId> = None;
-    for encoded in bytes.chunks_exact(RECOVERY_CHECKPOINT_TABLE_RECORD_BYTES) {
+    for encoded in bytes
+        .as_chunks::<RECOVERY_CHECKPOINT_TABLE_RECORD_BYTES>()
+        .0
+    {
         let record = RecoveryCheckpointTableRecord::decode(encoded)?;
         if previous.is_some_and(|previous| previous >= record.object_id)
             || record.payload_offset != cursor

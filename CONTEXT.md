@@ -176,7 +176,7 @@ availability without claiming that the stored payload bytes have been rehashed.
 _Avoid_: Container publication proof, verified Chunk, GC deletion proof
 
 **Container publication proof**:
-Evidence carried from the Container writer through sampled durable publication,
+Evidence carried from the Container writer through durable publication,
 or produced later by a complete independent Container read. Writer evidence
 binds prior Chunk identities to the exact serialized Locations. Independent
 content-verifying read, recovery, and scrub evidence additionally recomputes checksums and logical

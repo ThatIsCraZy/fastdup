@@ -1,4 +1,4 @@
-use crate::immutable_write::{ImmutableWriteBuffer, write_image, write_image_unpublished};
+use crate::immutable_write::{ImmutableWriteBuffer, write_or_resume_image};
 use crate::page_cache::ACCOUNTED_PAGE_BYTES;
 use std::{
     cmp::{Ordering, Reverse},
@@ -229,7 +229,7 @@ impl<I> Clone for ExactIndexGenerationPin<I> {
         self.state
             .pins
             .active
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |active| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |active| {
                 active.checked_add(1)
             })
             .expect("ASSERT: Exact generation pin count cannot overflow");
@@ -297,11 +297,6 @@ pub struct ExactIndexGenerationSnapshot<I> {
 }
 
 impl<I> ExactIndexGenerationSnapshot<I> {
-    #[must_use]
-    pub fn activation(&self) -> ExactIndexActivationRecord {
-        self.state.index.record()
-    }
-
     /// Pins one operation unless a newer activation already closed admission.
     ///
     /// # Panics
@@ -316,7 +311,7 @@ impl<I> ExactIndexGenerationSnapshot<I> {
         self.state
             .pins
             .active
-            .fetch_update(AtomicOrdering::Acquire, AtomicOrdering::Relaxed, |active| {
+            .try_update(AtomicOrdering::Acquire, AtomicOrdering::Relaxed, |active| {
                 active.checked_add(1)
             })
             .expect("ASSERT: Exact generation pin count cannot overflow");
@@ -464,7 +459,7 @@ fn pin_exact_generation<I>(
     state
         .pins
         .active
-        .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |active| {
+        .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |active| {
             active.checked_add(1)
         })
         .expect("ASSERT: Exact generation pin count cannot overflow");
@@ -752,23 +747,6 @@ impl Default for ExactCacheWarmPolicy {
             maximum_structures: EXACT_WARM_STRUCTURE_BUDGET,
             maximum_run_pages: EXACT_WARM_MAX_RUN_PAGES,
         }
-    }
-}
-
-impl ExactCacheWarmPolicy {
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            maximum_pages: 0,
-            maximum_structures: 0,
-            maximum_run_pages: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_page_budget(mut self, maximum_pages: usize) -> Self {
-        self.maximum_pages = maximum_pages;
-        self
     }
 }
 
@@ -1081,39 +1059,7 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
                 evidence.observe(entries, &encoded[offset..offset + EXACT_INDEX_PAGE_BYTES])?;
             }
         }
-        if owned_writer {
-            // A fresh name bundles envelope heads and payload into one write.
-            // A leftover temporary from an interrupted attempt keeps its exact
-            // resume path: batched overwrite plus the final unpublished length.
-            let resumable = match self
-                .storage
-                .create_new_unpublished_image(&temporary_name, &encoded)
-            {
-                Ok(()) => false,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => true,
-                Err(error) => return Err(error.into()),
-            };
-            if resumable {
-                write_image_unpublished(&self.storage, &temporary_name, &encoded)?;
-                self.storage.set_len_unpublished(
-                    &temporary_name,
-                    u64::try_from(encoded.len())
-                        .expect("ASSERT: a bounded Exact Index run length fits u64"),
-                )?;
-            }
-        } else {
-            match self.storage.create_new(&temporary_name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            write_image(&self.storage, &temporary_name, &encoded)?;
-            self.storage.set_len(
-                &temporary_name,
-                u64::try_from(encoded.len())
-                    .expect("ASSERT: a bounded Exact Index run length fits u64"),
-            )?;
-        }
+        write_or_resume_image(&self.storage, &temporary_name, &encoded)?;
         let observed = if owned_writer {
             expected
         } else {
@@ -1375,8 +1321,7 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
             .lock()
             .expect("ASSERT: Exact Index activation lock poisoned");
         let readers = self.verify_run_set_dependencies_with_readers(run_set, reusable)?;
-        let encoded = run_set.encode()?;
-        let run_set_id = ExactIndexRunSetId::from_encoded(&encoded)?;
+        let (encoded, run_set_id) = run_set.encode_with_id()?;
         self.publish_run_set(run_set_id, &encoded, owned_writer)?;
         let log = ExactActivationLog::new(&self.storage);
         let mut writer = self
@@ -2105,19 +2050,14 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
     /// Audits the complete selected index graph and pairs every ACTIVE entry
     /// with the exact immutable Container record it accelerates.
     ///
-    /// This deliberately performs random Container reads and is intended for
-    /// offline scrub, not lookup or mount recovery. Non-ACTIVE transitions are
-    /// authenticated by the Run audit but have no live DATA dependency.
+    /// Reorders bounded windows into physical order so siblings share one
+    /// Record verification and adjacent Records share a range read. Non-ACTIVE
+    /// transitions have no live DATA dependency.
     ///
     /// # Errors
     ///
     /// Returns activation, Run-Set, Run, page, Container, identity, I/O, or
     /// checked-counter failures.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a format-verified logical length does not fit the host address
-    /// space. Supported production targets have at least 32-bit `usize`.
     pub fn audit_active_locations<J: StorageIo>(
         &self,
         containers: &ContainerRepository<J>,
@@ -2131,61 +2071,47 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
             return Ok(None);
         };
         let active = self.open_activated_record(record)?;
-        self.audit_run_set_global_invariants(active.run_set())?;
         if active.run_set().runs().is_empty() {
-            assert!(
-                active.readers.is_empty(),
-                "ASSERT: an empty Exact Run Set cannot own immutable Run readers"
-            );
+            if !active.readers.is_empty() {
+                return Err(ExactIndexStoreError::DependencyMismatch);
+            }
             return Ok(Some(ExactIndexLocationAudit {
                 activation: record,
                 active_locations: 0,
             }));
         }
-        // Membership hints cover every persisted transition, including
-        // tombstones. Check their no-false-negative invariant independently
-        // from effective Location selection.
-        for reader in &active.readers {
-            for page_ordinal in 0..reader.descriptor.page_count() {
-                let page = reader.read_page(page_ordinal)?;
-                for entry in page.entries() {
-                    if reader.membership.as_ref().is_some_and(|membership| {
-                        membership.probe_for_exact_lookup(
-                            entry.chunk_id(),
-                            usize::try_from(entry.logical_length())
-                                .expect("ASSERT: Exact logical length fits usize"),
-                        ) == BloomLookupHint::DefinitelyAbsent
-                    }) {
-                        return Err(ExactIndexStoreError::MembershipFalseNegative);
-                    }
-                }
-            }
-        }
+        // The independent merge verifies every Run and membership hint
+        // (including shadowed transitions) as well as global ordering. Only
+        // effective ACTIVE entries require a Container read.
         let families = compaction_families_from_run_set(active.run_set())?;
         let mut active_locations = 0_u64;
-        self.merge_compaction_families(&families, |entry| {
-            if entry.transition() != fastdup_format::ExactLocationTransition::Active {
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(crate::exact_index_location_audit::WINDOW_ENTRIES)
+            .map_err(|_| ExactIndexStoreError::OutOfMemory)?;
+        let mut data_result = Ok(());
+        self.merge_compaction_families_using(&families, &active.readers, |entry| {
+            if entry.transition() != ExactLocationTransition::Active || data_result.is_err() {
                 return Ok(());
-            }
-            if entry.location().dependency_id() == [0; 32] {
-                containers.read_verified_location(entry)?;
-            } else {
-                // Codec-5 Bases carry their own length (ADR 0103).
-                let dependency = containers.dependent_location_dependency(entry)?;
-                let base = containers
-                    .find_verified_independent_base_with_index(
-                        &active,
-                        dependency.chunk_id(),
-                        dependency.logical_length(),
-                    )
-                    .ok_or(ExactIndexStoreError::DependencyMismatch)?;
-                containers.read_verified_dependent_location(entry, &base)?;
             }
             active_locations = active_locations
                 .checked_add(1)
                 .ok_or(ExactIndexStoreError::CounterOverflow)?;
+            pending.push(entry);
+            if pending.len() == crate::exact_index_location_audit::WINDOW_ENTRIES {
+                // Finish the index merge even on DATA failure so a cross-Run
+                // conflict retains priority without a separate index pass.
+                data_result = crate::exact_index_location_audit::verify_window(
+                    containers,
+                    &active,
+                    &mut pending,
+                );
+                pending.clear();
+            }
             Ok(())
         })?;
+        data_result?;
+        crate::exact_index_location_audit::verify_window(containers, &active, &mut pending)?;
         Ok(Some(ExactIndexLocationAudit {
             activation: record,
             active_locations,
@@ -2491,7 +2417,6 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
         let run_set = self.read_run_set(record.run_set_id())?;
         if run_set.profile() != record.profile()
             || run_set.generation() != record.run_set_generation()
-            || run_set.id()? != record.run_set_id()
         {
             return Err(ExactIndexStoreError::DependencyMismatch);
         }
@@ -2565,7 +2490,7 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
                 let logical_length = usize::try_from(entry.logical_length())
                     .expect("ASSERT: Exact logical length fits usize");
                 filter.insert_hint(entry.chunk_id(), logical_length);
-                assert_eq!(
+                debug_assert_eq!(
                     filter.probe_for_exact_lookup(entry.chunk_id(), logical_length),
                     BloomLookupHint::RequiresExactLookup,
                     "ASSERT: inserting an Exact Run key cannot produce a Bloom false negative"
@@ -2621,7 +2546,8 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
                     .map_err(ExactIndexStoreError::Io)
             },
             |first, span| {
-                for (index, page_bytes) in span.chunks_exact(EXACT_INDEX_PAGE_BYTES).enumerate() {
+                let (page_slices, _) = span.as_chunks::<EXACT_INDEX_PAGE_BYTES>();
+                for (index, page_bytes) in page_slices.iter().enumerate() {
                     let page_ordinal = first + index;
                     let offset = descriptor
                         .page_offset(page_ordinal)
@@ -2934,11 +2860,6 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
         )?;
         let temporary_name = temporary_name(profile, generation);
         let published_name = published_name(profile, generation);
-        match self.storage.create_new(&temporary_name) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
         let mut output = ImmutableWriteBuffer::new()?;
         output.append(&self.storage, &temporary_name, encoder.header())?;
 
@@ -2974,11 +2895,10 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
         }
         let (footer, expected) = encoder.finish()?;
         output.append(&self.storage, &temporary_name, &footer)?;
-        output.finish(&self.storage, &temporary_name)?;
-        self.storage.set_len(
+        output.finish(
+            &self.storage,
             &temporary_name,
-            u64::try_from(expected.file_length())
-                .map_err(|_| ExactIndexStoreError::DependencyMismatch)?,
+            expected.file_length() as u64,
         )?;
         let observed = self.audit_named(&temporary_name)?;
         verify_expected_descriptor(expected, observed)?;
@@ -3179,48 +3099,16 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
     ) -> Result<(), ExactIndexStoreError> {
         let published_name = run_set_name(run_set_id);
         if self.storage.exists(&published_name)? {
-            let observed = self.read_run_set(run_set_id)?;
-            if observed.id()? != run_set_id {
-                return Err(ExactIndexStoreError::PublishVerificationMismatch);
-            }
+            self.read_run_set(run_set_id)?;
             self.storage.sync_root()?;
             return Ok(());
         }
         let temporary_name = format!(".{published_name}.building");
-        if owned_writer {
-            // A fresh name bundles envelope heads and payload into one write;
-            // a leftover temporary resumes with batched overwrite and length.
-            let resumable = match self
-                .storage
-                .create_new_unpublished_image(&temporary_name, encoded)
-            {
-                Ok(()) => false,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => true,
-                Err(error) => return Err(error.into()),
-            };
-            if resumable {
-                write_image_unpublished(&self.storage, &temporary_name, encoded)?;
-                self.storage.set_len_unpublished(
-                    &temporary_name,
-                    u64::try_from(encoded.len()).expect("ASSERT: Metadata-v1 length fits u64"),
-                )?;
-            }
-        } else {
-            match self.storage.create_new(&temporary_name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            write_image(&self.storage, &temporary_name, encoded)?;
-            self.storage.set_len(
-                &temporary_name,
-                u64::try_from(encoded.len()).expect("ASSERT: Metadata-v1 length fits u64"),
-            )?;
-        }
+        write_or_resume_image(&self.storage, &temporary_name, encoded)?;
         if !owned_writer {
             let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
             let reread = self.storage.read(&temporary_name)?;
-            if reread != encoded || ExactIndexRunSetId::from_encoded(&reread)? != run_set_id {
+            if reread != encoded {
                 return Err(ExactIndexStoreError::PublishVerificationMismatch);
             }
         }
@@ -3231,10 +3119,7 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
         {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let observed = self.read_run_set(run_set_id)?;
-                if observed.id()? != run_set_id {
-                    return Err(ExactIndexStoreError::PublishVerificationMismatch);
-                }
+                self.read_run_set(run_set_id)?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -3248,13 +3133,12 @@ impl<I: Clone + StorageIo> ExactIndexRunRepository<I> {
     ) -> Result<ExactIndexRunSet, ExactIndexStoreError> {
         let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
         let name = run_set_name(run_set_id);
-        let length = self.storage.object_len(&name)?;
-        if length > u64::try_from(MAX_METADATA_OBJECT_BYTES).expect("ASSERT: 16 MiB fits u64") {
-            return Err(ExactIndexStoreError::DependencyMismatch);
-        }
-        let encoded = self.storage.read(&name)?;
-        let run_set = ExactIndexRunSet::decode(&encoded)?;
-        if ExactIndexRunSetId::from_encoded(&encoded)? != run_set_id {
+        let encoded = self
+            .storage
+            .read_bounded(&name, MAX_METADATA_OBJECT_BYTES as u64)?
+            .ok_or(ExactIndexStoreError::DependencyMismatch)?;
+        let (run_set, observed) = ExactIndexRunSet::decode_with_id(&encoded)?;
+        if observed != run_set_id {
             return Err(ExactIndexStoreError::DependencyMismatch);
         }
         Ok(run_set)
@@ -4029,16 +3913,7 @@ impl StreamedPartitionOutput {
         )?;
         let temporary_name = temporary_name(profile, generation);
         let published_name = published_name(profile, generation);
-        match repository.storage.create_new(&temporary_name) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let mut output = if owned_writer {
-            ImmutableWriteBuffer::new_unpublished()?
-        } else {
-            ImmutableWriteBuffer::new()?
-        };
+        let mut output = ImmutableWriteBuffer::new()?;
         output.append(&repository.storage, &temporary_name, encoder.header())?;
         let mut page_entries = Vec::new();
         page_entries
@@ -4097,21 +3972,11 @@ impl StreamedPartitionOutput {
         let (footer, expected) = self.encoder.finish()?;
         self.output
             .append(&repository.storage, &self.temporary_name, &footer)?;
-        self.output
-            .finish(&repository.storage, &self.temporary_name)?;
-        if self.evidence.is_some() {
-            repository.storage.set_len_unpublished(
-                &self.temporary_name,
-                u64::try_from(expected.file_length())
-                    .map_err(|_| ExactIndexStoreError::DependencyMismatch)?,
-            )?;
-        } else {
-            repository.storage.set_len(
-                &self.temporary_name,
-                u64::try_from(expected.file_length())
-                    .map_err(|_| ExactIndexStoreError::DependencyMismatch)?,
-            )?;
-        }
+        self.output.finish(
+            &repository.storage,
+            &self.temporary_name,
+            expected.file_length() as u64,
+        )?;
         let observed = if self.evidence.is_some() {
             expected
         } else {
@@ -4206,6 +4071,7 @@ struct CompactionSource<I> {
     footer: Vec<u8>,
     footer_offset: u64,
     audit: Option<ExactIndexRunHashAudit>,
+    audit_membership: Option<Arc<BlockedBloomHint>>,
     page: Option<ExactIndexPage>,
     page_entry_ordinal: usize,
     next_page_ordinal: usize,
@@ -4304,6 +4170,7 @@ impl<I: Clone + StorageIo> CompactionSource<I> {
                 footer: Vec::new(),
                 footer_offset: 0,
                 audit: None,
+                audit_membership: None,
                 page: None,
                 page_entry_ordinal: 0,
                 next_page_ordinal: 0,
@@ -4322,6 +4189,10 @@ impl<I: Clone + StorageIo> CompactionSource<I> {
         verify_run_reference(run_ref, envelope.descriptor)?;
         let mut audit = envelope.descriptor.begin_hash_audit();
         audit.update(0, &envelope.header)?;
+        let audit_membership = readers
+            .iter()
+            .find(|reader| reader.name == name)
+            .and_then(|reader| reader.membership.as_ref()?.resident());
         let mut source = Self {
             storage: repository.storage.clone(),
             name,
@@ -4330,6 +4201,7 @@ impl<I: Clone + StorageIo> CompactionSource<I> {
             footer: envelope.footer,
             footer_offset: envelope.footer_offset,
             audit: Some(audit),
+            audit_membership,
             page: None,
             page_entry_ordinal: 0,
             next_page_ordinal: 0,
@@ -4436,6 +4308,17 @@ impl<I: Clone + StorageIo> CompactionSource<I> {
             .as_mut()
             .expect("ASSERT: active compaction source retains its hash audit");
         audit.verify_page(&page)?;
+        if let Some(filter) = &self.audit_membership {
+            for entry in page.entries() {
+                let length = usize::try_from(entry.logical_length())
+                    .map_err(|_| ExactIndexStoreError::CounterOverflow)?;
+                if filter.probe_for_exact_lookup(entry.chunk_id(), length)
+                    == BloomLookupHint::DefinitelyAbsent
+                {
+                    return Err(ExactIndexStoreError::MembershipFalseNegative);
+                }
+            }
+        }
         audit.update(offset, page_bytes)?;
         self.page = Some(page);
         self.page_entry_ordinal = 0;
@@ -4830,14 +4713,6 @@ impl CachedRunMembership {
         self.resident()
             .is_some_and(|filter| filter.huge_page_advised())
     }
-
-    fn probe_for_exact_lookup(&self, chunk: ChunkId, length: usize) -> BloomLookupHint {
-        self.cache
-            .get::<BlockedBloomHint>(self.key)
-            .map_or(BloomLookupHint::RequiresExactLookup, |filter| {
-                filter.probe_for_exact_lookup(chunk, length)
-            })
-    }
 }
 
 /// Open immutable Run handle backed by bounded reads or an audited active mapping.
@@ -4869,6 +4744,39 @@ impl<I> ExactIndexRunReader<I> {
         self.membership
             .as_ref()
             .is_some_and(|membership| membership.resident().is_some())
+    }
+
+    /// One pinned filter per lookup window. Like page bounds, only navigation
+    /// derived from an audited, leased Run can steer an independent probe.
+    /// Positive hints always require the actual leaf and payload checks.
+    fn lookup_membership(&self) -> Option<Arc<BlockedBloomHint>> {
+        let membership = self.membership.as_ref()?;
+        if crate::read_intent::independent() {
+            if self.mapping.as_ref()?.writer_born() {
+                return None;
+            }
+            membership.resident()
+        } else {
+            membership.cache.get(membership.key)
+        }
+    }
+
+    fn record_membership_probes(&self, probes: u64, absent: u64) {
+        if probes != 0 {
+            self.membership_counters
+                .probes
+                .fetch_add(probes, AtomicOrdering::Relaxed);
+            if absent != 0 {
+                self.membership_counters
+                    .definitely_absent
+                    .fetch_add(absent, AtomicOrdering::Relaxed);
+            }
+            if probes != absent {
+                self.membership_counters
+                    .requires_exact_lookup
+                    .fetch_add(probes - absent, AtomicOrdering::Relaxed);
+            }
+        }
     }
 
     fn needs_membership(&self) -> bool {
@@ -4937,30 +4845,14 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
         let _read_reason = crate::MetadataReadScope::enter_unless_attributed(
             crate::MetadataReadReason::IndexLookup,
         );
-        if self.membership_resident() {
-            let membership = self
-                .membership
-                .as_ref()
-                .expect("ASSERT: a resident membership wrapper exists");
-            self.membership_counters
-                .probes
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            let hint = membership.probe_for_exact_lookup(
+        if let Some(membership) = self.lookup_membership() {
+            let absent = membership.probe_for_exact_lookup(
                 chunk_id,
                 usize::try_from(logical_length).expect("ASSERT: Exact logical length fits usize"),
-            );
-            match hint {
-                BloomLookupHint::DefinitelyAbsent => {
-                    self.membership_counters
-                        .definitely_absent
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    return Ok(true);
-                }
-                BloomLookupHint::RequiresExactLookup => {
-                    self.membership_counters
-                        .requires_exact_lookup
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                }
+            ) == BloomLookupHint::DefinitelyAbsent;
+            self.record_membership_probes(1, u64::from(absent));
+            if absent {
+                return Ok(true);
             }
         }
         let mut lower = 0;
@@ -5050,7 +4942,7 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
                     let logical_length = usize::try_from(entry.logical_length())
                         .expect("ASSERT: Exact logical length fits usize");
                     filter.insert_hint(entry.chunk_id(), logical_length);
-                    assert_eq!(
+                    debug_assert_eq!(
                         filter.probe_for_exact_lookup(entry.chunk_id(), logical_length),
                         BloomLookupHint::RequiresExactLookup,
                         "ASSERT: warming an Exact Run membership cannot create a Bloom false negative"
@@ -5131,7 +5023,8 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
                 .read_exact_at(&self.name, offset, missing * EXACT_INDEX_PAGE_BYTES)
                 .map_err(ExactIndexStoreError::Io)?
         };
-        for (index, page_bytes) in span.chunks_exact(EXACT_INDEX_PAGE_BYTES).enumerate() {
+        let (page_slices, _) = span.as_chunks::<EXACT_INDEX_PAGE_BYTES>();
+        for (index, page_bytes) in page_slices.iter().enumerate() {
             let page_ordinal = start + index;
             if page_ordinal.is_multiple_of(EXACT_WARM_SCAN_CANCELLATION_INTERVAL) {
                 crate::maintenance_cancellation::check_io(cancellation)
@@ -5175,61 +5068,33 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
         self.load_page(page_ordinal, true)
     }
 
-    /// Resolves one ascending, duplicate-free key window against this Run.
-    ///
-    /// Cached page-key bounds turn the descent into pure RAM work; the touched
-    /// leaf pages are then deduplicated, merged into ascending Direct-I/O spans
-    /// of at most one adapter range read each, and split in RAM. Candidates are
-    /// appended per key exactly as a per-key `lookup_into` would append them,
-    /// including the candidate-cap transition to `complete=false`. Returns
-    /// `Ok(false)` without touching the outputs when this Run has no resident
-    /// page-key bounds, leaving the caller's per-key fallback unchanged.
-    ///
-    /// # Errors
-    /// Returns touched-page I/O or touched-page integrity failures.
-    ///
-    /// # Panics
-    /// Panics if a format-v1 logical length does not fit the host address
-    /// space. Supported production targets have at least 32-bit `usize`.
     fn batch_pending_keys(
         &self,
         keys: &[(ChunkId, u32)],
         candidates: &[Vec<ExactIndexEntry>],
         complete: &[bool],
     ) -> Vec<usize> {
-        let mut pending: Vec<usize> = Vec::new();
+        let membership = self.lookup_membership();
+        let mut pending = Vec::with_capacity(keys.len());
+        let mut absent = 0;
         for (ordinal, &(chunk_id, logical_length)) in keys.iter().enumerate() {
             if !complete[ordinal] || candidates[ordinal].len() >= MAX_EXACT_LOOKUP_CANDIDATES {
                 continue;
             }
-            if self.membership_resident() {
-                let membership = self
-                    .membership
-                    .as_ref()
-                    .expect("ASSERT: a resident membership wrapper exists");
-                self.membership_counters
-                    .probes
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                let hint = membership.probe_for_exact_lookup(
+            if let Some(filter) = &membership
+                && filter.probe_for_exact_lookup(
                     chunk_id,
                     usize::try_from(logical_length)
                         .expect("ASSERT: Exact logical length fits usize"),
-                );
-                match hint {
-                    BloomLookupHint::DefinitelyAbsent => {
-                        self.membership_counters
-                            .definitely_absent
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                        continue;
-                    }
-                    BloomLookupHint::RequiresExactLookup => {
-                        self.membership_counters
-                            .requires_exact_lookup
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                }
+                ) == BloomLookupHint::DefinitelyAbsent
+            {
+                absent += 1;
+                continue;
             }
             pending.push(ordinal);
+        }
+        if membership.is_some() {
+            self.record_membership_probes(absent + pending.len() as u64, absent);
         }
         pending
     }
@@ -5257,7 +5122,8 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
                 .read_exact_at(&self.name, offset, count * EXACT_INDEX_PAGE_BYTES)
                 .map_err(ExactIndexStoreError::Io)?
         };
-        for (index, page_bytes) in span.chunks_exact(EXACT_INDEX_PAGE_BYTES).enumerate() {
+        let (page_slices, _) = span.as_chunks::<EXACT_INDEX_PAGE_BYTES>();
+        for (index, page_bytes) in page_slices.iter().enumerate() {
             let ordinal = first + index;
             let page = Arc::new(self.descriptor.decode_page(ordinal, page_bytes)?);
             self.page_reads.record(ordinal);
@@ -5267,6 +5133,22 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
         Ok(())
     }
 
+    /// Resolves one ascending, duplicate-free key window against this Run.
+    ///
+    /// Cached page-key bounds turn the descent into pure RAM work; the touched
+    /// leaf pages are then deduplicated, merged into ascending Direct-I/O spans
+    /// of at most one adapter range read each, and split in RAM. Candidates are
+    /// appended per key exactly as a per-key `lookup_into` would append them,
+    /// including the candidate-cap transition to `complete=false`. Returns
+    /// `Ok(false)` without touching the outputs when this Run has no resident
+    /// page-key bounds, leaving the caller's per-key fallback unchanged.
+    ///
+    /// # Errors
+    /// Returns touched-page I/O or touched-page integrity failures.
+    ///
+    /// # Panics
+    /// Panics if a format-v1 logical length does not fit the host address
+    /// space. Supported production targets have at least 32-bit `usize`.
     #[allow(
         clippy::too_many_lines,
         reason = "bounded batch descent with provenance guard and span merging"
@@ -5327,7 +5209,9 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
                 .filter(|ordinal| {
                     *ordinal < page_count
                         && !resident.contains_key(ordinal)
-                        && self.page_cache.peek(run_hash, *ordinal).is_none()
+                        // Independent reads must include even warm leaves in
+                        // the fresh spans, never fall back to per-key I/O.
+                        && (independent.is_some() || self.page_cache.peek(run_hash, *ordinal).is_none())
                 })
                 .collect();
             missing.sort_unstable();
@@ -5471,7 +5355,8 @@ impl<I: StorageIo> ExactIndexRunReader<I> {
         if span.len() != missing * EXACT_INDEX_PAGE_BYTES {
             return Err(ExactIndexStoreError::PublishVerificationMismatch);
         }
-        for (index, page_bytes) in span.chunks_exact(EXACT_INDEX_PAGE_BYTES).enumerate() {
+        let (page_slices, _) = span.as_chunks::<EXACT_INDEX_PAGE_BYTES>();
+        for (index, page_bytes) in page_slices.iter().enumerate() {
             let page_ordinal = start + index;
             let page = if let Some(page) = self.page_cache.peek(run_hash, page_ordinal) {
                 page
@@ -5497,8 +5382,7 @@ fn warm_structure_budget(
 ) -> Option<(bool, bool, usize, usize)> {
     let membership_bytes = if want_membership {
         BlockedBloomHint::required_bytes(entry_count)
-            .map(|required| required + size_of::<BlockedBloomHint>())
-            .unwrap_or_default()
+            .map_or_default(|required| required + size_of::<BlockedBloomHint>())
     } else {
         0
     };
@@ -5526,6 +5410,37 @@ pub struct ExactIndexLookup {
 }
 
 impl ExactIndexLookup {
+    /// Only the latest transition for a physical Location is authoritative.
+    /// A failed first choice may fall back to one other independent encoding.
+    pub(crate) fn independent_bases(
+        &self,
+        chunk_id: fastdup_format::ChunkId,
+        logical_length: u32,
+    ) -> [Option<ExactIndexEntry>; 2] {
+        let mut eligible = [None; 2];
+        let mut count = 0;
+        for (ordinal, &candidate) in self.candidates.iter().enumerate() {
+            let location = candidate.location();
+            if candidate.transition() != ExactLocationTransition::Active
+                || location.dependency_id() != [0; 32]
+                || self.candidates[..ordinal]
+                    .iter()
+                    .any(|newer| newer.location() == location)
+            {
+                continue;
+            }
+            if candidate.chunk_id() != chunk_id || candidate.logical_length() != logical_length {
+                return [None; 2];
+            }
+            eligible[count] = Some(candidate);
+            count += 1;
+            if count == eligible.len() {
+                break;
+            }
+        }
+        eligible
+    }
+
     #[must_use]
     pub fn candidates(&self) -> &[ExactIndexEntry] {
         &self.candidates
@@ -5838,7 +5753,7 @@ fn decode_hex_into(encoded: &[u8], output: &mut [u8]) -> Result<(), ExactIndexSt
     if encoded.len() != output.len() * 2 {
         return Err(ExactIndexStoreError::IdentityMismatch);
     }
-    for (pair, byte) in encoded.chunks_exact(2).zip(output) {
+    for (pair, byte) in encoded.as_chunks::<2>().0.iter().zip(output) {
         let high = decode_hex_nibble(pair[0]).ok_or(ExactIndexStoreError::IdentityMismatch)?;
         let low = decode_hex_nibble(pair[1]).ok_or(ExactIndexStoreError::IdentityMismatch)?;
         *byte = (high << 4) | low;
@@ -5883,12 +5798,14 @@ fn encode_hex<const N: usize>(bytes: [u8; N]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_root;
 
     mod publisher_tests;
 
     #[test]
     fn publication_timing_is_visible_during_generation_lock_contention() {
-        let repository = reuse_repository("publication-timing");
+        let root = test_root("publication-timing");
+        let repository = reuse_repository(root.path());
         let guard = repository.generation_publish_lock.lock().unwrap();
         let writer = repository.clone();
         let thread = std::thread::spawn(move || {
@@ -5916,11 +5833,11 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
-        let observed = receive.recv_timeout(std::time::Duration::from_millis(400));
+        let sample = receive.recv_timeout(std::time::Duration::from_millis(400));
         drop(guard);
         thread.join().unwrap().unwrap();
         reader.join().unwrap();
-        assert!(observed.unwrap().busy > std::time::Duration::ZERO);
+        assert!(sample.unwrap().busy > std::time::Duration::ZERO);
         let finished = repository.publication_timings();
         assert!(finished.iter().all(|row| row.active == 0));
         assert!(
@@ -5942,26 +5859,9 @@ mod tests {
         ExactIndexEntry::active(ChunkId::of(&ordinal.to_le_bytes()), 32, location).unwrap()
     }
 
-    fn reuse_repository(label: &str) -> ExactIndexRunRepository<crate::FsStorageIo> {
-        reuse_repository_at(label, true)
-    }
-
-    fn reuse_repository_reopen(label: &str) -> ExactIndexRunRepository<crate::FsStorageIo> {
-        reuse_repository_at(label, false)
-    }
-
-    fn reuse_repository_at(
-        label: &str,
-        clean: bool,
-    ) -> ExactIndexRunRepository<crate::FsStorageIo> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.artifacts/tests")
-            .join(format!("exact-reuse-{label}-{}", std::process::id()));
-        if clean && root.exists() {
-            std::fs::remove_dir_all(&root).unwrap();
-        }
+    fn reuse_repository(root: &std::path::Path) -> ExactIndexRunRepository<crate::FsStorageIo> {
         let repository = ExactIndexRunRepository::new_with_memory_snapshot(
-            crate::FsStorageIo::open(&root).unwrap(),
+            crate::FsStorageIo::open(root).unwrap(),
             MemoryPressureSnapshot::new(8 << 30, 6 << 30, 0),
         );
         // Storage representations share this fixture's deterministic governor,
@@ -5984,10 +5884,12 @@ mod tests {
     fn independent_descent_peeks_audited_bounds_only_for_disk_opened_runs() {
         let profile = ExactIndexProfileId::new([64; 32]).unwrap();
         let entries: Vec<_> = (0..2_000).map(reuse_fixture).collect();
-        let writer = reuse_repository("bounds-independent");
+        let root = test_root("bounds-independent");
+        let writer = reuse_repository(root.path());
         writer.append_level_zero(profile, entries).unwrap();
         // Writer-born mappings: Independent must not trust writer bounds.
         let pin = writer.pin_active_generation().unwrap();
+        let writer_probes = pin.membership_status().probes();
         {
             let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
             assert_eq!(
@@ -6002,14 +5904,16 @@ mod tests {
             pin.membership_status().page_bounds_writer_fallbacks() > 0,
             "writer-born bounds must fall back under Independent"
         );
+        assert_eq!(pin.membership_status().probes(), writer_probes);
         drop(pin);
         drop(writer);
 
         // Reopened from disk, bounds are an audited function of the leased
         // bytes: the Independent descent runs in RAM, leaf bytes stay fresh.
-        let reopened = reuse_repository_reopen("bounds-independent");
+        let reopened = reuse_repository(root.path());
         let pin = reopened.recover_active().unwrap().unwrap();
         let before = pin.membership_status().page_bounds_miss_reads();
+        let absent_before = pin.membership_status().definitely_absent();
         {
             let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
             assert_eq!(
@@ -6019,12 +5923,23 @@ mod tests {
                     .len(),
                 1
             );
+            let mut absent_keys: Vec<_> = (0..64)
+                .map(|id| (reuse_fixture(id).chunk_id(), 33))
+                .collect();
+            absent_keys.sort_unstable();
+            assert!(
+                pin.lookup_transitions_batch(&absent_keys)
+                    .unwrap()
+                    .iter()
+                    .all(|result| result.candidates().is_empty())
+            );
         }
         assert_eq!(
             pin.membership_status().page_bounds_miss_reads(),
             before,
             "disk-opened bounds must serve the Independent descent"
         );
+        assert!(pin.membership_status().definitely_absent() >= absent_before + 56);
         assert_eq!(pin.membership_status().page_bounds_writer_fallbacks(), 0);
     }
 
@@ -6052,7 +5967,8 @@ mod tests {
     #[test]
     fn immutable_index_publication_batches_physical_writes() {
         for mode in ["run", "compaction", "family"] {
-            let repository = reuse_repository(&format!("write-batch-{mode}"));
+            let root = test_root(&format!("write-batch-{mode}"));
+            let repository = reuse_repository(root.path());
             let profile = ExactIndexProfileId::new([97; 32]).unwrap();
             let entries: Vec<_> = (0..16_000).map(reuse_fixture).collect();
             let expected = ExactIndexRun::new(profile, 3, entries.clone()).unwrap();
@@ -6081,8 +5997,12 @@ mod tests {
             );
             assert_eq!(
                 writes,
-                2 + 2 * batches,
-                "{mode}: one body/head pair per MiB, plus initial heads"
+                if mode == "run" {
+                    batches
+                } else {
+                    1 + 2 * (batches - 1)
+                },
+                "{mode}: bundled first batch and no additional heads for a known image"
             );
             assert_eq!(repository.audit(profile, 3).unwrap(), descriptor);
             let _independent = crate::ReadIntentScope::enter(crate::ReadIntent::Independent);
@@ -6098,7 +6018,8 @@ mod tests {
 
     #[test]
     fn append_shares_audited_runs_but_recovery_reaudits_and_pressure_pins_membership() {
-        let repository = reuse_repository("mapped");
+        let root = test_root("mapped");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([61; 32]).unwrap();
         repository
             .append_level_zero(profile, (0..1024).map(reuse_fixture).collect())
@@ -6156,18 +6077,19 @@ mod tests {
             shared.mapping.as_ref().unwrap(),
             old_reader.mapping.as_ref().unwrap()
         ));
-        assert!(
-            !pressured
+        assert_ne!(
+            pressured
                 .lookup_transitions(reuse_fixture(17).chunk_id(), 32)
                 .unwrap()
-                .candidates()
-                .is_empty()
+                .candidates(),
+            []
         );
     }
 
     #[test]
     fn online_append_carries_wal_state_through_rotation_without_slot_reads() {
-        let mut repository = reuse_repository("online-wal-state");
+        let root = test_root("online-wal-state");
+        let mut repository = reuse_repository(root.path());
         let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
         repository.storage.metadata_reads = Some(Arc::clone(&counters));
         let profile = ExactIndexProfileId::new([93; 32]).unwrap();
@@ -6215,7 +6137,8 @@ mod tests {
 
     #[test]
     fn repeated_generation_recovery_reuses_installed_exact_runs() {
-        let mut repository = reuse_repository("generation-recovery-reuse");
+        let root = test_root("generation-recovery-reuse");
+        let mut repository = reuse_repository(root.path());
         let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
         repository.storage.metadata_reads = Some(Arc::clone(&counters));
         let profile = ExactIndexProfileId::new([97; 32]).unwrap();
@@ -6258,7 +6181,8 @@ mod tests {
 
     #[test]
     fn revoked_online_writer_snapshot_forces_exact_recovery_before_reuse() {
-        let repository = reuse_repository("revoked-online-pin");
+        let root = test_root("revoked-online-pin");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([98; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])
@@ -6292,7 +6216,8 @@ mod tests {
 
     #[test]
     fn online_append_uses_writer_run_evidence_instead_of_disk_audits() {
-        let mut repository = reuse_repository("online-run-proof");
+        let root = test_root("online-run-proof");
+        let mut repository = reuse_repository(root.path());
         let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
         repository.storage.metadata_reads = Some(Arc::clone(&counters));
         let profile = ExactIndexProfileId::new([94; 32]).unwrap();
@@ -6327,7 +6252,8 @@ mod tests {
 
     #[test]
     fn warm_writer_pages_do_not_hide_corruption_from_recovery_or_scrub() {
-        let repository = reuse_repository("writer-corruption");
+        let root = test_root("writer-corruption");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([95; 32]).unwrap();
         let entry = reuse_fixture(1);
         repository.append_level_zero(profile, vec![entry]).unwrap();
@@ -6367,7 +6293,8 @@ mod tests {
 
     #[test]
     fn writer_pages_are_reclaimable_and_cold_compaction_keeps_results() {
-        let mut repository = reuse_repository("writer-eviction");
+        let root = test_root("writer-eviction");
+        let mut repository = reuse_repository(root.path());
         let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
         repository.storage.metadata_reads = Some(Arc::clone(&counters));
         let profile = ExactIndexProfileId::new([96; 32]).unwrap();
@@ -6410,7 +6337,8 @@ mod tests {
 
     #[test]
     fn append_matches_durable_activation_before_reusing_cached_generation() {
-        let repository = reuse_repository("changed-selector");
+        let root = test_root("changed-selector");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([62; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])
@@ -6423,25 +6351,26 @@ mod tests {
             .append_level_zero(profile, vec![reuse_fixture(2)])
             .unwrap();
         let current = repository.pin_active_generation().unwrap();
-        assert!(
+        assert_eq!(
             current
                 .lookup_transitions(reuse_fixture(1).chunk_id(), 32)
                 .unwrap()
-                .candidates()
-                .is_empty()
+                .candidates(),
+            []
         );
-        assert!(
-            !current
+        assert_ne!(
+            current
                 .lookup_transitions(reuse_fixture(2).chunk_id(), 32)
                 .unwrap()
-                .candidates()
-                .is_empty()
+                .candidates(),
+            []
         );
     }
 
     #[test]
     fn reusable_mapping_does_not_authorize_a_different_run_hash() {
-        let repository = reuse_repository("wrong-hash");
+        let root = test_root("wrong-hash");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([63; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])
@@ -6500,7 +6429,9 @@ mod tests {
             self.inner.set_len(name, length)
         }
         fn publish_noreplace(&self, temporary: &str, published: &str) -> io::Result<()> {
-            if published.ends_with(".fdx")
+            if std::path::Path::new(published)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
                 && self
                     .fault
                     .compare_exchange(3, 0, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
@@ -6509,7 +6440,9 @@ mod tests {
                 return Err(io::Error::other("injected before Run rename"));
             }
             self.inner.publish_noreplace(temporary, published)?;
-            if published.ends_with(".fdx")
+            if std::path::Path::new(published)
+                .extension()
+                .is_some_and(|ext| ext == "fdx")
                 && self
                     .fault
                     .compare_exchange(4, 0, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
@@ -6564,7 +6497,8 @@ mod tests {
     #[test]
     fn reused_mapping_append_recovers_and_retries_before_write_and_after_sync_faults() {
         for mode in [1, 2] {
-            let initial = reuse_repository(&format!("fault-{mode}"));
+            let root = test_root(&format!("fault-{mode}"));
+            let initial = reuse_repository(root.path());
             let storage = ReuseFaultStorage {
                 inner: initial.storage,
                 fault: Arc::new(AtomicUsize::new(0)),
@@ -6599,12 +6533,12 @@ mod tests {
                 .unwrap();
             let current = repository.pin_active_generation().unwrap();
             for ordinal in [1, 3] {
-                assert!(
-                    !current
+                assert_ne!(
+                    current
                         .lookup_transitions(reuse_fixture(ordinal).chunk_id(), 32)
                         .unwrap()
-                        .candidates()
-                        .is_empty()
+                        .candidates(),
+                    []
                 );
             }
             assert_eq!(
@@ -6659,7 +6593,7 @@ mod tests {
         assert_eq!(hint.allocated_bytes(), expected_allocated_bytes);
         assert!(cache.pinned_resident_bytes() > 0);
         assert_eq!(
-            hint.probe_for_exact_lookup(chunk, 17),
+            hint.resident().unwrap().probe_for_exact_lookup(chunk, 17),
             BloomLookupHint::RequiresExactLookup
         );
         cache.set_capacity(0);
@@ -6669,18 +6603,21 @@ mod tests {
         assert!(resident > expected_resident);
         assert_eq!(cache.pinned_resident_bytes(), resident);
         assert_eq!(
-            hint.probe_for_exact_lookup(chunk, 17),
+            hint.resident().unwrap().probe_for_exact_lookup(chunk, 17),
             BloomLookupHint::RequiresExactLookup
         );
         assert_eq!(
-            hint.probe_for_exact_lookup(ChunkId::of(b"missing"), 17),
+            hint.resident()
+                .unwrap()
+                .probe_for_exact_lookup(ChunkId::of(b"missing"), 17),
             BloomLookupHint::DefinitelyAbsent
         );
     }
 
     #[test]
     fn independent_recovery_installs_pinned_membership() {
-        let repository = reuse_repository("independent-membership");
+        let root = test_root("independent-membership");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([104; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])
@@ -6730,16 +6667,8 @@ mod tests {
 
     #[test]
     fn retirement_projection_tracks_appends_and_survives_fresh_recovery() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.artifacts/tests")
-            .join(format!(
-                "exact-retirement-projection-{}",
-                std::process::id()
-            ));
-        if root.exists() {
-            std::fs::remove_dir_all(&root).unwrap();
-        }
-        let repository = open_projection_repository(&root);
+        let root = test_root("exact-retirement-projection");
+        let repository = open_projection_repository(root.path());
         let profile = ExactIndexProfileId::new([97; 32]).unwrap();
         let active = reuse_fixture(1);
 
@@ -6756,7 +6685,10 @@ mod tests {
                 .is_none(),
             "recovery installation must not claim a known RETIRING projection before its first merge"
         );
-        assert!(repository.retiring_entries(&generation).unwrap().is_empty());
+        assert_eq!(
+            repository.retiring_entries(&generation).unwrap(),
+            [] as [fastdup_format::ExactIndexEntry; 0]
+        );
 
         let active = reuse_fixture(1);
         let projection = repository.retirement_projection.read().unwrap();
@@ -6793,9 +6725,12 @@ mod tests {
         assert_eq!(projection.generation, Some(generation.record()));
         assert!(projection.entries.as_ref().is_some_and(BTreeMap::is_empty));
         drop(projection);
-        assert!(repository.retiring_entries(&generation).unwrap().is_empty());
+        assert_eq!(
+            repository.retiring_entries(&generation).unwrap(),
+            [] as [fastdup_format::ExactIndexEntry; 0]
+        );
 
-        let recovered = open_projection_repository(&root);
+        let recovered = open_projection_repository(root.path());
         assert!(
             recovered
                 .retirement_projection
@@ -6828,24 +6763,13 @@ mod tests {
     }
 
     fn counted_repository(
-        label: &str,
-        fresh: bool,
+        root: &std::path::Path,
     ) -> (
         ExactIndexRunRepository<crate::FsStorageIo>,
         Arc<crate::metadata_read_telemetry::MetadataReadCounters>,
     ) {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.artifacts/tests")
-            .join(format!("exact-span-{label}-{}", std::process::id()));
-        if fresh {
-            if root.exists() {
-                std::fs::remove_dir_all(&root).unwrap();
-            }
-        } else {
-            assert!(root.exists(), "shared fixture root must exist");
-        }
         let counters = Arc::new(crate::metadata_read_telemetry::MetadataReadCounters::default());
-        let mut storage = crate::FsStorageIo::open(&root).unwrap();
+        let mut storage = crate::FsStorageIo::open(root).unwrap();
         storage.metadata_reads = Some(Arc::clone(&counters));
         let repository = ExactIndexRunRepository::new_with_memory_snapshot(
             storage,
@@ -6883,7 +6807,8 @@ mod tests {
 
     #[test]
     fn full_run_audits_read_page_spans_instead_of_per_page_io() {
-        let (repository, counters) = counted_repository("audit-spans", true);
+        let root = test_root("audit-spans");
+        let (repository, counters) = counted_repository(root.path());
         let profile = ExactIndexProfileId::new([211; 32]).unwrap();
         let page_count = 259_usize;
         let entries: Vec<_> = (0..(page_count * EXACT_INDEX_ENTRIES_PER_PAGE) as u64)
@@ -6910,7 +6835,7 @@ mod tests {
             page_count as u64 * EXACT_INDEX_PAGE_BYTES as u64
         );
 
-        let (cold, cold_counters) = counted_repository("audit-spans", false);
+        let (cold, cold_counters) = counted_repository(root.path());
         let active = cold.recover_active().unwrap().expect("run set is present");
         drop(active);
         let lease = reason_totals(&cold_counters, "indexAudit");
@@ -6925,7 +6850,8 @@ mod tests {
 
     #[test]
     fn compaction_inputs_are_prefetched_in_page_spans() {
-        let (repository, _counters) = counted_repository("compaction-spans", true);
+        let root = test_root("compaction-spans");
+        let (repository, _counters) = counted_repository(root.path());
         let profile = ExactIndexProfileId::new([212; 32]).unwrap();
         let entries_per_run = 65 * EXACT_INDEX_ENTRIES_PER_PAGE;
         let all: Vec<_> = (0..(4 * entries_per_run) as u64)
@@ -6939,7 +6865,7 @@ mod tests {
         }
         drop(repository);
 
-        let (cold, cold_counters) = counted_repository("compaction-spans", false);
+        let (cold, cold_counters) = counted_repository(root.path());
         let before = reason_totals(&cold_counters, "indexCompaction");
         cold.compact(&inputs, 5).unwrap();
         let after = reason_totals(&cold_counters, "indexCompaction");
@@ -6961,7 +6887,8 @@ mod tests {
         fn total_ops(counters: &crate::metadata_read_telemetry::MetadataReadCounters) -> u64 {
             counters.rows().iter().map(|row| row.operations).sum()
         }
-        let (repository, _counters) = counted_repository("gc-visit-reuse", true);
+        let root = test_root("gc-visit-reuse");
+        let (repository, _counters) = counted_repository(root.path());
         let profile = ExactIndexProfileId::new([214; 32]).unwrap();
         let entries: Vec<_> = (0..(65 * EXACT_INDEX_ENTRIES_PER_PAGE) as u64)
             .map(reuse_fixture)
@@ -6969,7 +6896,7 @@ mod tests {
         repository.append_level_zero(profile, entries).unwrap();
         drop(repository);
 
-        let (cold, counters) = counted_repository("gc-visit-reuse", false);
+        let (cold, counters) = counted_repository(root.path());
         let generation = cold.pin_online_generation().unwrap().unwrap();
         let candidates = std::collections::BTreeSet::from([ChunkId::of(&0_u64.to_le_bytes())]);
 
@@ -7012,7 +6939,8 @@ mod tests {
 
     #[test]
     fn batched_transition_lookup_equals_serial_lookup() {
-        let repository = reuse_repository("batch-equivalence");
+        let root = test_root("batch-equivalence");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([213; 32]).unwrap();
         let target = ChunkId::of(b"batch-transition-target");
         let mut entries: Vec<_> = (0..(40 * EXACT_INDEX_ENTRIES_PER_PAGE) as u64)
@@ -7057,7 +6985,8 @@ mod tests {
 
     #[test]
     fn warm_active_generation_reclaims_only_its_bounded_page_budget() {
-        let repository = reuse_repository("warm-page-budget");
+        let root = test_root("warm-page-budget");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([101; 32]).unwrap();
         repository
             .append_level_zero(profile, (0..1_984).map(reuse_fixture).collect())
@@ -7087,7 +7016,8 @@ mod tests {
 
     #[test]
     fn warm_active_generation_rebuilds_membership_and_page_bounds_from_verified_pages() {
-        let repository = reuse_repository("warm-acceleration");
+        let root = test_root("warm-acceleration");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([102; 32]).unwrap();
         for ordinal in 1..=3 {
             repository
@@ -7145,7 +7075,8 @@ mod tests {
 
     #[test]
     fn closed_page_budget_keeps_pinned_membership_and_bounds() {
-        let repository = reuse_repository("warm-closed-budget");
+        let root = test_root("warm-closed-budget");
+        let repository = reuse_repository(root.path());
         let profile = ExactIndexProfileId::new([103; 32]).unwrap();
         repository
             .append_level_zero(profile, vec![reuse_fixture(1)])

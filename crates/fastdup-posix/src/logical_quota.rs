@@ -93,7 +93,7 @@ impl QuotaBucket {
             return;
         }
         self.used_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_sub(bytes)
             })
             .expect("ASSERT: logical quota release must have been accounted");

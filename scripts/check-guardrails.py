@@ -43,7 +43,6 @@ ALLOWED_UNSAFE_CODE_SRC_FILES = {
     "crates/fastdup-store/src/allocator_memory.rs",
     "crates/fastdup-store/src/long_lived_arena.rs",
     "crates/fastdup-store/src/maintenance_ioprio.rs",
-    "crates/fastdup-store/src/prefix_context.rs",
     "crates/fastdup-store/src/seqcdc.rs",
     "crates/fastdup-store/src/similarity_simd.rs",
     "crates/fastdup-similarity-bench/src/immutable_mmap.rs",

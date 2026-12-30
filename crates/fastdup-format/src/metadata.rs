@@ -34,15 +34,7 @@ pub enum MetadataObjectKind {
 ///
 /// Returns any envelope integrity, length, padding, or identity failure.
 pub fn metadata_object_kind(bytes: &[u8]) -> Result<MetadataObjectKind, MetadataFormatError> {
-    let object = decode_metadata_object(None, bytes)?;
-    Ok(match object.kind {
-        MANIFEST_LEAF_KIND => MetadataObjectKind::ManifestLeaf,
-        NAMESPACE_ROOT_KIND => MetadataObjectKind::NamespaceRoot,
-        EXACT_INDEX_RUN_SET_KIND => MetadataObjectKind::ExactIndexRunSet,
-        MANIFEST_INNER_KIND => MetadataObjectKind::ManifestInnerNode,
-        NAMESPACE_SHARD_KIND => MetadataObjectKind::NamespaceShard,
-        unknown => MetadataObjectKind::Unknown(unknown),
-    })
+    Ok(VerifiedMetadataObject::decode(bytes)?.kind())
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -73,16 +65,61 @@ impl MetadataObjectId {
     }
 }
 
-pub(crate) struct DecodedMetadataObject<'a> {
-    pub id: MetadataObjectId,
-    pub kind: u16,
-    pub payload: &'a [u8],
+/// A verified envelope borrowing exactly the bytes whose identity and
+/// checksum were checked. Payload decoders still validate their own schema.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedMetadataObject<'a> {
+    pub(crate) id: MetadataObjectId,
+    pub(crate) kind: u16,
+    pub(crate) payload: &'a [u8],
+}
+
+impl<'a> VerifiedMetadataObject<'a> {
+    /// Verifies the envelope, including its payload checksum and identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns any length, format, checksum, padding or identity error.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, MetadataFormatError> {
+        decode_metadata_object(None, bytes)
+    }
+
+    #[must_use]
+    pub const fn id(self) -> MetadataObjectId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> MetadataObjectKind {
+        match self.kind {
+            MANIFEST_LEAF_KIND => MetadataObjectKind::ManifestLeaf,
+            NAMESPACE_ROOT_KIND => MetadataObjectKind::NamespaceRoot,
+            EXACT_INDEX_RUN_SET_KIND => MetadataObjectKind::ExactIndexRunSet,
+            MANIFEST_INNER_KIND => MetadataObjectKind::ManifestInnerNode,
+            NAMESPACE_SHARD_KIND => MetadataObjectKind::NamespaceShard,
+            unknown => MetadataObjectKind::Unknown(unknown),
+        }
+    }
+
+    pub(crate) fn payload_for(self, kind: u16) -> Result<&'a [u8], MetadataFormatError> {
+        if self.kind != kind {
+            return Err(MetadataFormatError::UnsupportedOrReservedField);
+        }
+        Ok(self.payload)
+    }
 }
 
 pub(crate) fn encode_metadata_object(
     object_kind: u16,
     payload: &[u8],
 ) -> Result<Vec<u8>, MetadataFormatError> {
+    encode_metadata_object_with_id(object_kind, payload).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn encode_metadata_object_with_id(
+    object_kind: u16,
+    payload: &[u8],
+) -> Result<(Vec<u8>, MetadataObjectId), MetadataFormatError> {
     let payload_length =
         u64::try_from(payload.len()).map_err(|_| MetadataFormatError::ArithmeticOverflow)?;
     let unaligned_length = METADATA_HEADER_BYTES
@@ -111,13 +148,13 @@ pub(crate) fn encode_metadata_object(
         crc32c_with_zeroed_field(&bytes[..METADATA_HEADER_BYTES], HEADER_CRC_OFFSET);
     put_u32(&mut bytes, HEADER_CRC_OFFSET, header_checksum);
     bytes[METADATA_HEADER_BYTES..METADATA_HEADER_BYTES + payload.len()].copy_from_slice(payload);
-    Ok(bytes)
+    Ok((bytes, object_id))
 }
 
 pub(crate) fn decode_metadata_object(
     expected_kind: Option<u16>,
     bytes: &[u8],
-) -> Result<DecodedMetadataObject<'_>, MetadataFormatError> {
+) -> Result<VerifiedMetadataObject<'_>, MetadataFormatError> {
     if bytes.len() < METADATA_HEADER_BYTES
         || bytes.len() > MAX_METADATA_OBJECT_BYTES
         || !bytes.len().is_multiple_of(OBJECT_ALIGNMENT)
@@ -172,7 +209,7 @@ pub(crate) fn decode_metadata_object(
     if stored_id != computed_id {
         return Err(MetadataFormatError::ObjectIdMismatch);
     }
-    Ok(DecodedMetadataObject {
+    Ok(VerifiedMetadataObject {
         id: stored_id,
         kind: object_kind,
         payload,

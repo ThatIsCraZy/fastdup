@@ -51,10 +51,10 @@ pub use container::{
     PreparedDependentRecord, PreparedEncodedRecord, PreparedIndependentRecord,
     PreparedSparseXorRecord, PreparedZstdPrefixRecord, RECORD_HEADER_BYTES, RawRecord,
     RecoveryIndexCandidate, SealedContainer, SealedContainerDescriptor, SparseXorRecord,
-    SparseXorRun, StructuralChunk, VerifiedChunkBackingId, VerifiedChunkLocation,
-    VerifiedChunkPayload, VerifiedContainerImage, VerifiedContainerPublication,
-    VerifiedRawLocation, VerifiedReadView, VerifiedRecordPayloads, VerifiedRecoveryIndex,
-    ZstdPrefixDependency, ZstdPrefixRecord,
+    SparseXorRun, StructuralChunk, StructuredContainerImage, VerifiedChunkBackingId,
+    VerifiedChunkLocation, VerifiedChunkPayload, VerifiedContainerImage,
+    VerifiedContainerPublication, VerifiedRawLocation, VerifiedReadView, VerifiedRecordPayloads,
+    VerifiedRecoveryIndex, ZstdPrefixDependency, ZstdPrefixRecord,
 };
 pub use container_generation_high_water::{
     CONTAINER_GENERATION_HIGH_WATER_RECORD_BYTES, ContainerGenerationHighWaterFormatError,
@@ -88,7 +88,7 @@ pub use manifest_inner::{
 };
 pub use metadata::{
     MAX_METADATA_OBJECT_BYTES, METADATA_HEADER_BYTES, MetadataFormatError, MetadataObjectId,
-    MetadataObjectKind, metadata_object_kind,
+    MetadataObjectKind, VerifiedMetadataObject, metadata_object_kind,
 };
 pub use metadata_mark_catalog::{
     METADATA_MARK_CATALOG_HEADER_BYTES, METADATA_MARK_CATALOG_ROW_BYTES, MetadataMarkCatalogAudit,

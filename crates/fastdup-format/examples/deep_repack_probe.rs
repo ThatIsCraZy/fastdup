@@ -1,6 +1,6 @@
 //! Dry-run deep-repack probe over sampled sealed Containers.
 //!
-//! Usage: deep_repack_probe <container-or-dir> [more paths...]
+//! Usage: `deep_repack_probe` <container-or-dir> [more paths...]
 //!
 //! The probe decodes independent Containers in memory, regroups their
 //! verified Chunk payloads, and reports the encoded size at several Zstd
@@ -124,7 +124,7 @@ fn load(paths: &[PathBuf]) -> Sample {
             sample.skipped += 1;
             continue;
         };
-        let start = range.offset() as usize;
+        let start = usize::try_from(range.offset()).expect("sample fits address space");
         let Some(index_bytes) = bytes.get(start..start + range.length()) else {
             sample.skipped += 1;
             continue;
@@ -148,7 +148,10 @@ fn load(paths: &[PathBuf]) -> Sample {
         let mut current = 0_u64;
         let mut chunks = 0_usize;
         for ((offset, length), candidate) in records {
-            let Some(record) = bytes.get(offset as usize..offset as usize + length) else {
+            let Some(record) = bytes.get(
+                usize::try_from(offset).expect("sample fits address space")
+                    ..usize::try_from(offset).expect("sample fits address space") + length,
+            ) else {
                 continue;
             };
             let Ok(decoded) =
@@ -187,6 +190,10 @@ fn encoded_size(decoded: &[u8], region_bytes: usize, level: i32) -> u64 {
     total
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "only rounded display ratios use floats; byte accounting stays integral"
+)]
 fn report(label: &str, sample: &Sample, streams: &[&[u8]], region_bytes: usize, level: i32) {
     let started = Instant::now();
     let mut encoded = sample.chunks as u64 * CHUNK_OVERHEAD_BYTES;
@@ -225,7 +232,9 @@ fn main() {
         report("per-container", &sample, &per_container, REGION_512, level);
     }
 
-    let mut merged = Vec::with_capacity(sample.decoded_bytes as usize);
+    let mut merged = Vec::with_capacity(
+        usize::try_from(sample.decoded_bytes).expect("sample fits address space"),
+    );
     for payload in &sample.per_container {
         merged.extend_from_slice(payload);
     }

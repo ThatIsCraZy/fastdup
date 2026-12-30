@@ -384,10 +384,19 @@ async fn handle_request(
         Err(_) => error_response("invalid_request"),
     };
     if let Some(frontend) = response.frontend.as_mut() {
-        frontend.details =
-            tokio::task::spawn_blocking(move || runtime_telemetry::snapshot(&appliance, &storage))
-                .await
-                .ok();
+        // Logical bytes already include recipes adopted by the checkpoint.
+        // Counters for actual reduction and publication cover both writers.
+        let early = appliance.write_through_bytes();
+        frontend.exact_hit_bytes = frontend.exact_hit_bytes.saturating_add(early.exact_hit);
+        frontend.new_chunk_bytes = frontend.new_chunk_bytes.saturating_add(early.new_chunk);
+        frontend.physical_container_bytes = frontend
+            .physical_container_bytes
+            .saturating_add(early.physical_container);
+        frontend.details = tokio::task::spawn_blocking(move || {
+            runtime_telemetry::snapshot(&appliance, &storage, early)
+        })
+        .await
+        .ok();
     }
     let mut encoded = serde_json::to_vec(&response)
         .map_err(|error| format!("management response encode failed: {error}"))?;
@@ -883,10 +892,8 @@ mod tests {
 
     #[tokio::test]
     async fn socket_is_root_only() {
-        let root = std::env::temp_dir().join(format!(
-            "fastdup-management-permissions-{}",
-            std::process::id()
-        ));
+        // TMPDIR includes the checkout path. Leave room for the Unix socket name.
+        let root = std::env::temp_dir().join(format!("mgmt-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("create management fixture root");
         let listener = ManagementListener::bind(&root).expect("bind management socket");
         let mode = std::fs::metadata(root.join(SOCKET_NAME))

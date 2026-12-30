@@ -3,6 +3,8 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+
 pub fn decode_pfx(archive: &[u8], password: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     if archive.is_empty()
         || archive.len() > 1_048_576
@@ -31,7 +33,7 @@ pub fn decode_pfx(archive: &[u8], password: &str) -> Result<(Vec<u8>, Vec<u8>), 
         Ok(output.stdout)
     };
     let leaf = extract(&["-clcerts", "-nokeys"])?;
-    let certificates = rustls_pemfile::certs(&mut std::io::Cursor::new(&leaf))
+    let certificates = CertificateDer::pem_slice_iter(&leaf)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "Invalid certificate")?;
     if certificates.len() != 1 {
@@ -43,7 +45,9 @@ pub fn decode_pfx(archive: &[u8], password: &str) -> Result<(Vec<u8>, Vec<u8>), 
         return Err("Certificate is expired or not yet valid".into());
     }
     let key = extract(&["-nocerts", "-nodes"])?;
-    if rustls_pemfile::private_key(&mut std::io::Cursor::new(&key))
+    if PrivateKeyDer::pem_slice_iter(&key)
+        .next()
+        .transpose()
         .map_err(|_| "Invalid private key")?
         .is_none()
     {

@@ -2,7 +2,7 @@ use core::fmt;
 
 use crate::metadata::{
     EXACT_INDEX_RUN_SET_KIND, MAX_METADATA_OBJECT_BYTES, MetadataFormatError, MetadataObjectId,
-    decode_metadata_object, encode_metadata_object,
+    decode_metadata_object, encode_metadata_object_with_id,
 };
 use crate::{ChunkId, ExactIndexProfileId, ExactIndexRunDescriptor};
 
@@ -28,7 +28,7 @@ impl ExactIndexRunSetId {
     ///
     /// Returns envelope, payload, canonical-order, or identity errors.
     pub fn from_encoded(bytes: &[u8]) -> Result<Self, ExactIndexRunSetError> {
-        decode_with_id(bytes).map(|(_, identity)| identity)
+        ExactIndexRunSet::decode_with_id(bytes).map(|(_, identity)| identity)
     }
 
     #[must_use]
@@ -309,6 +309,15 @@ impl ExactIndexRunSet {
     ///
     /// Returns canonical, arithmetic, size, allocation, or envelope errors.
     pub fn encode(&self) -> Result<Vec<u8>, ExactIndexRunSetError> {
+        self.encode_with_id().map(|(bytes, _)| bytes)
+    }
+
+    /// Returns the canonical image and the identity computed for its envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and encoding errors as [`Self::encode`].
+    pub fn encode_with_id(&self) -> Result<(Vec<u8>, ExactIndexRunSetId), ExactIndexRunSetError> {
         validate_runs(self.profile, &self.runs)?;
         let payload_length = payload_length(self.runs.len(), RUN_ENTRY_BYTES)?;
         let mut payload = Vec::new();
@@ -342,7 +351,8 @@ impl ExactIndexRunSet {
             let start = PAYLOAD_HEADER_BYTES + ordinal * RUN_ENTRY_BYTES;
             run.encode(&mut payload[start..start + RUN_ENTRY_BYTES]);
         }
-        Ok(encode_metadata_object(EXACT_INDEX_RUN_SET_KIND, &payload)?)
+        let (bytes, id) = encode_metadata_object_with_id(EXACT_INDEX_RUN_SET_KIND, &payload)?;
+        Ok((bytes, ExactIndexRunSetId(id)))
     }
 
     /// Decodes and fully validates one content-addressed Run Set.
@@ -352,7 +362,7 @@ impl ExactIndexRunSet {
     /// Returns envelope, payload, allocation, profile, duplicate, or canonical
     /// ordering failures.
     pub fn decode(bytes: &[u8]) -> Result<Self, ExactIndexRunSetError> {
-        decode_with_id(bytes).map(|(run_set, _)| run_set)
+        Self::decode_with_id(bytes).map(|(run_set, _)| run_set)
     }
 
     /// Returns the content identity of this canonical Run Set.
@@ -361,61 +371,67 @@ impl ExactIndexRunSet {
     ///
     /// Returns any encoding failure.
     pub fn id(&self) -> Result<ExactIndexRunSetId, ExactIndexRunSetError> {
-        ExactIndexRunSetId::from_encoded(&self.encode()?)
+        self.encode_with_id().map(|(_, identity)| identity)
     }
-}
 
-fn decode_with_id(
-    bytes: &[u8],
-) -> Result<(ExactIndexRunSet, ExactIndexRunSetId), ExactIndexRunSetError> {
-    let object = decode_metadata_object(Some(EXACT_INDEX_RUN_SET_KIND), bytes)?;
-    let payload = object.payload;
-    if payload.len() < PAYLOAD_HEADER_BYTES {
-        return Err(ExactIndexRunSetError::InvalidPayload);
+    /// Validates a complete Run Set and returns its verified envelope identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same integrity and canonical ordering errors as [`Self::decode`].
+    pub fn decode_with_id(
+        bytes: &[u8],
+    ) -> Result<(ExactIndexRunSet, ExactIndexRunSetId), ExactIndexRunSetError> {
+        let object = decode_metadata_object(Some(EXACT_INDEX_RUN_SET_KIND), bytes)?;
+        let payload = object.payload;
+        if payload.len() < PAYLOAD_HEADER_BYTES {
+            return Err(ExactIndexRunSetError::InvalidPayload);
+        }
+        if payload[0..8] != PAYLOAD_MAGIC
+            || get_u16(payload, 8) != FORMAT_VERSION
+            || usize::from(get_u16(payload, 10)) != PAYLOAD_HEADER_BYTES
+            || usize::from(get_u16(payload, 12)) != RUN_ENTRY_BYTES
+            || get_u16(payload, 14) != 0
+            || get_u64(payload, 16) != 0
+            || payload[72..PAYLOAD_HEADER_BYTES]
+                .iter()
+                .any(|byte| *byte != 0)
+        {
+            return Err(ExactIndexRunSetError::InvalidPayload);
+        }
+        let generation = get_u64(payload, 24);
+        if generation == 0 {
+            return Err(ExactIndexRunSetError::InvalidGeneration);
+        }
+        let run_count = usize::try_from(get_u32(payload, 64))
+            .map_err(|_| ExactIndexRunSetError::ArithmeticOverflow)?;
+        if payload_length(run_count, RUN_ENTRY_BYTES)? != payload.len()
+            || usize::try_from(get_u32(payload, 68)) != Ok(payload.len())
+        {
+            return Err(ExactIndexRunSetError::InvalidPayload);
+        }
+        let mut profile = [0_u8; 32];
+        profile.copy_from_slice(&payload[32..64]);
+        let profile =
+            ExactIndexProfileId::new(profile).ok_or(ExactIndexRunSetError::InvalidProfile)?;
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(run_count)
+            .map_err(|_| ExactIndexRunSetError::OutOfMemory)?;
+        for ordinal in 0..run_count {
+            let start = PAYLOAD_HEADER_BYTES + ordinal * RUN_ENTRY_BYTES;
+            let entry = &payload[start..start + RUN_ENTRY_BYTES];
+            runs.push(ExactIndexRunRef::decode(profile, entry)?);
+        }
+        validate_runs(profile, &runs)?;
+        Ok((
+            ExactIndexRunSet {
+                profile,
+                generation,
+                runs,
+            },
+            ExactIndexRunSetId(object.id),
+        ))
     }
-    if payload[0..8] != PAYLOAD_MAGIC
-        || get_u16(payload, 8) != FORMAT_VERSION
-        || usize::from(get_u16(payload, 10)) != PAYLOAD_HEADER_BYTES
-        || usize::from(get_u16(payload, 12)) != RUN_ENTRY_BYTES
-        || get_u16(payload, 14) != 0
-        || get_u64(payload, 16) != 0
-        || payload[72..PAYLOAD_HEADER_BYTES]
-            .iter()
-            .any(|byte| *byte != 0)
-    {
-        return Err(ExactIndexRunSetError::InvalidPayload);
-    }
-    let generation = get_u64(payload, 24);
-    if generation == 0 {
-        return Err(ExactIndexRunSetError::InvalidGeneration);
-    }
-    let run_count = usize::try_from(get_u32(payload, 64))
-        .map_err(|_| ExactIndexRunSetError::ArithmeticOverflow)?;
-    if payload_length(run_count, RUN_ENTRY_BYTES)? != payload.len()
-        || usize::try_from(get_u32(payload, 68)) != Ok(payload.len())
-    {
-        return Err(ExactIndexRunSetError::InvalidPayload);
-    }
-    let mut profile = [0_u8; 32];
-    profile.copy_from_slice(&payload[32..64]);
-    let profile = ExactIndexProfileId::new(profile).ok_or(ExactIndexRunSetError::InvalidProfile)?;
-    let mut runs = Vec::new();
-    runs.try_reserve_exact(run_count)
-        .map_err(|_| ExactIndexRunSetError::OutOfMemory)?;
-    for ordinal in 0..run_count {
-        let start = PAYLOAD_HEADER_BYTES + ordinal * RUN_ENTRY_BYTES;
-        let entry = &payload[start..start + RUN_ENTRY_BYTES];
-        runs.push(ExactIndexRunRef::decode(profile, entry)?);
-    }
-    validate_runs(profile, &runs)?;
-    Ok((
-        ExactIndexRunSet {
-            profile,
-            generation,
-            runs,
-        },
-        ExactIndexRunSetId(object.id),
-    ))
 }
 
 fn validate_runs(

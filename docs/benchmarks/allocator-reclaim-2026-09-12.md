@@ -53,7 +53,7 @@ Setting `MALLOC_MMAP_THRESHOLD_=131072` reduced retention too but increased
 wall time from roughly 0.4 seconds to 3.8 seconds in this allocation-heavy
 workload, so it was not added to the service as a universal solution.
 
-## Production policy and bounds
+## Policy at the time of this experiment
 
 One daemon-owned background worker samples glibc counters and anonymous RSS.
 It requests `malloc_trim(0)` only if both free allocator blocks and anonymous
@@ -76,3 +76,18 @@ trim count and last trim time separately from cache occupancy. The new worker
 has not yet been deployed or measured during a full Veeam run. The A/B evidence
 establishes reclamation of the reproduced retention pattern, not a universal
 RSS bound or the absence of additional live-memory growth.
+
+## Follow-up on 30 December 2026
+
+Starting with FastDup 0.8.1-57, the worker checks memory pressure every two
+seconds. The regular probe still waits at least 30 seconds and 100 times the
+last probe cost. Near the reserve, an earlier probe is possible. After a
+trim that released at least a quarter of the reclaim threshold, the worker
+waits at least 15 seconds and 25 times the last probe cost. An ineffective
+trim keeps the regular backoff. The worker checks both allocator slack and
+resident memory before trimming.
+
+The [native repository trials](../testing/native-cache-2026-12-30.md)
+measure the resulting cache occupancy, time below the reserve and the
+transition to Veeam Active Full jobs. They also cover the later change to
+account for Veeam transport workers starting while the read cache is full.

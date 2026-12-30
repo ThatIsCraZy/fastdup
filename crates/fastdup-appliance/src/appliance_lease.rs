@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustix::fs::{FlockOperation, flock};
 
@@ -39,7 +39,6 @@ impl fmt::Display for ApplianceLeaseOwner {
 pub struct ApplianceLease {
     _file: File,
     owner: ApplianceLeaseOwner,
-    path: PathBuf,
 }
 
 impl ApplianceLease {
@@ -96,20 +95,11 @@ impl ApplianceLease {
         file.sync_all()?;
         File::open(metadata_root)?.sync_all()?;
 
-        Ok(Self {
-            _file: file,
-            owner,
-            path,
-        })
+        Ok(Self { _file: file, owner })
     }
 
     #[must_use]
     pub const fn owner(&self) -> ApplianceLeaseOwner {
         self.owner
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }

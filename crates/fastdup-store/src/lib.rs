@@ -19,6 +19,7 @@ mod container_generation_allocator;
 mod container_image_cache;
 mod dependent_base_pins;
 mod exact_activation_log;
+mod exact_index_location_audit;
 mod exact_index_read;
 mod exact_index_repository;
 mod gc_candidate_catalog;
@@ -26,6 +27,8 @@ mod gc_candidate_read;
 mod generation;
 mod generation_log;
 mod immutable_write;
+mod independent_read;
+pub use independent_read::IndependentObject;
 mod manifest_cache;
 mod manifest_reader;
 mod manifest_tree;
@@ -35,6 +38,8 @@ pub use manifest_tree::{ManifestRangeExtent, ManifestTreeSummary};
 mod cache_budget;
 mod direct_io;
 mod read_intent;
+#[cfg(test)]
+mod storage_handle_tests;
 mod unified_cache;
 pub use read_intent::{ReadIntent, ReadIntentScope};
 pub use unified_cache::{ReadCacheClass, ReadCacheKey, ReadCacheNamespace, ReadCacheStats};
@@ -111,6 +116,7 @@ pub use generation::{
     RecoveredGeneration, RequiredChunkVerifier, SuccessorPredecessor, VerifiedCommittedFile,
     WalTail,
 };
+pub use immutable_write::WRITE_BATCH_BYTES as IMMUTABLE_WRITE_BATCH_BYTES;
 pub use maintenance::{
     BackgroundMaintenanceJob, BackgroundMaintenanceReport, DataPoolUsage, DataPoolUsageError,
     EndToEndScrubReport, ExactIndexRebuildReport, GarbageCollectionPlan, GarbageCollectionReport,
@@ -187,28 +193,19 @@ use std::time::{Duration, Instant};
 
 use crate::read_cache::VerifiedChunkRead;
 use fastdup_format::{
-    AlignedContainerBytes, BuildingContainerHeader, ChunkId, ContainerId,
-    ContainerIntrinsicSummary, ContainerRecoveryEnvelope, ExactIndexEntry, ExactIndexLocation,
-    ExactLocationTransition, FOOTER_BYTES, FormatError, GC_FILL_COMPACTION_PHYSICAL_MAX_BYTES,
-    HEADER_BYTES, IncompressibilityGateMetrics, IncompressibilityGatePolicy, MAX_CONTAINER_BYTES,
-    PrehashedAdaptiveRegion, PrehashedChunk, PrehashedContiguousRegion, PreparedEncodedRecord,
-    SealedContainer, SealedContainerDescriptor, VerifiedChunkPayload, VerifiedContainerImage,
+    AlignedContainerBytes, ChunkId, ContainerId, ContainerIntrinsicSummary,
+    ContainerRecoveryEnvelope, ExactIndexEntry, ExactIndexLocation, ExactLocationTransition,
+    FOOTER_BYTES, FormatError, GC_FILL_COMPACTION_PHYSICAL_MAX_BYTES, HEADER_BYTES,
+    IncompressibilityGateMetrics, IncompressibilityGatePolicy, MAX_CONTAINER_BYTES,
+    PrehashedAdaptiveRegion, PrehashedChunk, PreparedEncodedRecord, SealedContainer,
+    SealedContainerDescriptor, VerifiedChunkPayload, VerifiedContainerImage,
     VerifiedContainerPublication,
 };
 use rayon::prelude::*;
 
 /// Hard allocation bound for one exact random read through [`StorageIo`].
 pub const MAX_STORAGE_RANGE_BYTES: usize = 1_024 * 1_024;
-/// Bytes read from each sampled Container region during owned publication.
-pub const PUBLICATION_SAMPLE_BYTES: usize = HEADER_BYTES;
 const MAINTENANCE_VERIFY_WINDOW_BYTES: u64 = 256 * 1_024 * 1_024;
-
-/// One exact range sampled from a just-written Container before publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PublicationSampleRange {
-    offset: u64,
-    length: usize,
-}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ContainerRemovalMetrics {
@@ -229,89 +226,6 @@ impl ContainerRemovalMetrics {
     pub(crate) const fn sync_wall(self) -> Duration {
         self.sync
     }
-}
-
-impl PublicationSampleRange {
-    #[must_use]
-    pub const fn offset(self) -> u64 {
-        self.offset
-    }
-
-    #[must_use]
-    pub const fn length(self) -> usize {
-        self.length
-    }
-}
-
-/// Returns the Header, aligned middle block, and Footer ranges sampled from an
-/// owned Container publication.
-///
-/// # Errors
-///
-/// Rejects an image too short to contain three distinct format blocks.
-pub fn publication_sample_ranges(
-    file_length: usize,
-) -> Result<[PublicationSampleRange; 3], StoreError> {
-    let footer_bytes = usize::try_from(FOOTER_BYTES)
-        .map_err(|_| StoreError::Format(FormatError::ArithmeticOverflow))?;
-    let minimum = PUBLICATION_SAMPLE_BYTES
-        .checked_mul(3)
-        .ok_or(StoreError::Format(FormatError::ArithmeticOverflow))?;
-    if file_length < minimum || footer_bytes != PUBLICATION_SAMPLE_BYTES {
-        return Err(StoreError::Format(FormatError::InvalidContainerLength(
-            file_length,
-        )));
-    }
-    let middle = (file_length / 2 / PUBLICATION_SAMPLE_BYTES) * PUBLICATION_SAMPLE_BYTES;
-    let footer = file_length
-        .checked_sub(footer_bytes)
-        .ok_or(StoreError::Format(FormatError::ArithmeticOverflow))?;
-    if middle < PUBLICATION_SAMPLE_BYTES
-        || middle
-            .checked_add(PUBLICATION_SAMPLE_BYTES)
-            .is_none_or(|end| end > footer)
-    {
-        return Err(StoreError::Format(FormatError::InvalidContainerLength(
-            file_length,
-        )));
-    }
-    Ok([
-        PublicationSampleRange {
-            offset: 0,
-            length: PUBLICATION_SAMPLE_BYTES,
-        },
-        PublicationSampleRange {
-            offset: u64::try_from(middle)
-                .map_err(|_| StoreError::Format(FormatError::ArithmeticOverflow))?,
-            length: PUBLICATION_SAMPLE_BYTES,
-        },
-        PublicationSampleRange {
-            offset: u64::try_from(footer)
-                .map_err(|_| StoreError::Format(FormatError::ArithmeticOverflow))?,
-            length: footer_bytes,
-        },
-    ])
-}
-
-/// Compares one sampled storage range with the exact writer image.
-///
-/// # Errors
-///
-/// Returns a publication mismatch for a wrong range length or any changed byte.
-pub fn verify_publication_sample(
-    writer_image: &[u8],
-    range: PublicationSampleRange,
-    actual: &[u8],
-) -> Result<(), StoreError> {
-    let start = usize::try_from(range.offset)
-        .map_err(|_| StoreError::Format(FormatError::ArithmeticOverflow))?;
-    let end = start
-        .checked_add(range.length)
-        .ok_or(StoreError::Format(FormatError::ArithmeticOverflow))?;
-    if actual.len() != range.length || writer_image.get(start..end) != Some(actual) {
-        return Err(StoreError::PublishVerificationMismatch);
-    }
-    Ok(())
 }
 
 /// Process-cost and byte-accounting evidence for one adaptive Container
@@ -336,8 +250,8 @@ pub struct AdaptiveContainerPublishMetrics {
 /// Opaque encoded Container image awaiting ordered durable publication.
 ///
 /// Construction performs the CPU-heavy adaptive region encoding and retains
-/// its Location evidence. Publication samples the stored Header, midpoint
-/// block, and Footer before returning that evidence.
+/// its Location evidence. Publication returns that evidence only after the
+/// complete image and its final name are durable.
 #[derive(Clone, Debug)]
 pub struct PreparedAdaptiveContainer {
     container_id: ContainerId,
@@ -488,11 +402,6 @@ impl ContainerStore {
         let _independent = ReadIntentScope::enter(ReadIntent::Independent);
         self.repository.verify_published()
     }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        self.repository.storage.root()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -512,8 +421,6 @@ pub struct PublishedContainerSummary {
 pub struct ContainerAuditSummary {
     containers: u64,
     chunks: u64,
-    raw_records: u64,
-    zstd_records: u64,
     file_bytes: u64,
     generation_high_water: Option<u64>,
 }
@@ -527,16 +434,6 @@ impl ContainerAuditSummary {
     #[must_use]
     pub const fn chunks(self) -> u64 {
         self.chunks
-    }
-
-    #[must_use]
-    pub const fn raw_records(self) -> u64 {
-        self.raw_records
-    }
-
-    #[must_use]
-    pub const fn zstd_records(self) -> u64 {
-        self.zstd_records
     }
 
     #[must_use]
@@ -582,13 +479,7 @@ impl PublishedContainerSummary {
     }
 }
 
-/// One complete immutable Container image transferred into its publication
-/// adapter exactly once.
-///
-/// The adapter owns every buffer until publication either fails or the root
-/// directory sync makes the no-replace name durable. Implementations must
-/// preserve the Building -> Body -> Sealed -> sampled VERIFY -> file sync ->
-/// rename -> root sync order encoded by [`StorageIo::publish_owned_container`].
+/// Physical tier selected by the writer for a new immutable Container.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ContainerPlacement {
     #[default]
@@ -604,9 +495,6 @@ pub enum ContainerPlacement {
 /// adapter and verify the ordinary Container envelope and payload.
 #[derive(Debug)]
 pub struct OwnedContainerPublication {
-    container_id: ContainerId,
-    container_generation: u64,
-    building_header: AlignedContainerBytes,
     sealed: AlignedContainerBytes,
     publication: VerifiedContainerPublication,
     temporary_name: String,
@@ -615,16 +503,6 @@ pub struct OwnedContainerPublication {
 }
 
 impl OwnedContainerPublication {
-    #[must_use]
-    pub const fn container_id(&self) -> ContainerId {
-        self.container_id
-    }
-
-    #[must_use]
-    pub const fn container_generation(&self) -> u64 {
-        self.container_generation
-    }
-
     #[must_use]
     pub fn sealed_len(&self) -> usize {
         self.sealed.len()
@@ -645,29 +523,17 @@ impl OwnedContainerPublication {
         self.placement
     }
 
-    #[must_use]
-    pub const fn with_placement(mut self, placement: ContainerPlacement) -> Self {
-        self.placement = placement;
-        self
-    }
-
     /// Consumes the capability into the exact writer inputs.
     #[must_use]
     pub fn into_parts(
         self,
     ) -> (
-        ContainerId,
-        u64,
-        AlignedContainerBytes,
         AlignedContainerBytes,
         VerifiedContainerPublication,
         String,
         String,
     ) {
         (
-            self.container_id,
-            self.container_generation,
-            self.building_header,
             self.sealed,
             self.publication,
             self.temporary_name,
@@ -701,6 +567,25 @@ pub trait StorageIo {
     ///
     /// Returns the backend's lookup or read error.
     fn read(&self, name: &str) -> io::Result<Vec<u8>>;
+    /// Reads one whole object up to a caller's limit. Returns `None` if
+    /// oversized, before allocating or fetching the payload. A backend can
+    /// pin one file and reuse its layout for the size check and the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns lookup, short-read or other backend errors.
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
+        let length = self.object_len(name)?;
+        if length > maximum {
+            return Ok(None);
+        }
+        let bytes = self.read(name)?;
+        if bytes.len() as u64 != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Some(bytes))
+    }
+
     /// Returns the current exact object length without reading its contents.
     ///
     /// # Errors
@@ -715,6 +600,28 @@ pub trait StorageIo {
     /// `UnexpectedEof` for a range outside the current object, or the backend's
     /// exact-read error. Partial bytes are never returned as verified evidence.
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>>;
+    /// Reads encoded Records for a plan that caches verified logical Chunks.
+    /// The backend may avoid retaining a second, physical copy. The caller
+    /// still verifies the selected Records and every returned Chunk.
+    ///
+    /// # Errors
+    /// Returns the same bounded-range and I/O errors as [`Self::read_exact_at`].
+    fn read_record_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_exact_at(name, offset, length)
+    }
+
+    /// Starts one independent read of a published immutable object. Filesystem
+    /// backends may reuse the freshly observed length for all ranges in it.
+    ///
+    /// # Errors
+    /// Returns lookup or storage length errors.
+    fn open_independent<'a>(&'a self, name: &'a str) -> io::Result<IndependentObject<'a>> {
+        let _independent = ReadIntentScope::enter(ReadIntent::Independent);
+        Ok(IndependentObject::new(
+            self.object_len(name)?,
+            move |offset, length| self.read_exact_at(name, offset, length),
+        ))
+    }
     /// Reads scattered immutable structure without speculative payload readahead.
     /// Adapters without read-advice support retain ordinary exact-read semantics.
     ///
@@ -899,37 +806,10 @@ impl Drop for FileMutation<'_> {
     }
 }
 
-// A resource ceiling limits idle descriptors; ownership and replacement remain
-// in the common cache. Active I/O may retain its File after cache eviction.
-static RESIDENT_FILE_HANDLES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[derive(Debug)]
-struct FileHandlePermit;
-impl FileHandlePermit {
-    fn acquire() -> Option<Self> {
-        RESIDENT_FILE_HANDLES
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-                |count| (count < CONTAINER_READ_FD_CAPACITY).then_some(count + 1),
-            )
-            .ok()
-            .map(|_| Self)
-    }
-}
-impl Drop for FileHandlePermit {
-    fn drop(&mut self) {
-        RESIDENT_FILE_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
 #[derive(Debug)]
 struct CachedReadFile {
     file: Arc<File>,
-    length: u64,
-    // Keeps the name's synchronization identity alive while it is cached.
-    _access: FileAccess,
-    _permit: FileHandlePermit,
+    access: FileAccess,
 }
 
 #[repr(align(64))]
@@ -988,25 +868,6 @@ impl ImmutableFileRegistry {
             cache.remove(Self::handle_key(name));
         }
     }
-
-    fn cache_file(&self, name: &str, file: CachedReadFile) {
-        self.handle_cache().insert(
-            Self::handle_key(name),
-            Arc::new(file),
-            size_of::<CachedReadFile>() as u64,
-            0,
-        );
-    }
-
-    fn cached(&self, name: &str, end: u64) -> io::Result<Option<Arc<File>>> {
-        self.handle_cache()
-            .get::<CachedReadFile>(Self::handle_key(name))
-            .map(|cached| {
-                check_read_end(end, cached.length)?;
-                Ok(Arc::clone(&cached.file))
-            })
-            .transpose()
-    }
 }
 
 type SharedImmutableFileRegistry = Arc<ImmutableFileRegistry>;
@@ -1049,23 +910,14 @@ impl ImmutableFileLease {
     }
 
     pub(crate) fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        read_cached_file_range(
+        read_snapshot(&self.file, &self.name, &self.registry, Some(&self.access))?.read(
             &self.file,
             &self.name,
-            &self.registry,
             self.metadata_reads.as_deref(),
             offset,
             length,
-            3,
+            RangeRead::Lease,
         )
-    }
-
-    pub(crate) fn logical_len(&self) -> io::Result<u64> {
-        direct_io::object_len(&self.file)
-    }
-
-    pub(crate) const fn file(&self) -> &File {
-        &self.file
     }
 }
 
@@ -1306,6 +1158,15 @@ enum CoordinatedRecordRead {
     Leader(RecordReadLeader),
     Follower(Arc<RecordReadFlight>),
     Bypass,
+}
+
+/// Manifest reads already probed the requested Chunk. They still need the
+/// cache for independent Bases. Location verification can reuse a payload
+/// only when its proof matches an eligible physical candidate.
+#[derive(Clone, Copy)]
+enum CandidateRead<'a> {
+    AfterMiss(Option<&'a VerifiedReadCache>),
+    VerifyLocation(&'a VerifiedReadCache),
 }
 
 impl RecordReadCoordinator {
@@ -1597,7 +1458,7 @@ impl<I: StorageIo> ContainerRepository<I> {
             return None;
         }
         self.data_references
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Acquire,
                 std::sync::atomic::Ordering::Relaxed,
                 |value| value.checked_add(1),
@@ -1720,7 +1581,7 @@ impl<I: StorageIo> ContainerRepository<I> {
     ///
     /// # Errors
     ///
-    /// Returns the first Prefix format, backend I/O, sampling, or durability
+    /// Returns the first Prefix format, backend I/O, or durability
     /// error. Existing published IDs are never replaced.
     pub fn publish_zstd_prefix_pairs_verified(
         &self,
@@ -1776,7 +1637,7 @@ impl<I: StorageIo> ContainerRepository<I> {
     }
 
     /// Publishes adaptive RAW/Zstd regions and returns writer-produced Location
-    /// evidence paired with the mandatory storage samples.
+    /// evidence after the final directory sync.
     ///
     /// This avoids decoding the just-published object a second time when a
     /// checkpoint constructs an Exact-Index level-zero Run.
@@ -1800,7 +1661,7 @@ impl<I: StorageIo> ContainerRepository<I> {
     }
 
     /// Publishes adaptive regions encoded by the bounded permanent worker pool
-    /// and returns writer-produced Location evidence after storage sampling.
+    /// and returns writer-produced Location evidence after durable publication.
     ///
     /// # Errors
     ///
@@ -1851,7 +1712,7 @@ impl<I: StorageIo> ContainerRepository<I> {
     }
 
     /// Publishes adaptive regions while measuring encoding separately from
-    /// ordered durable publication and storage sampling.
+    /// ordered durable publication.
     ///
     /// The returned Container remains the same complete verification evidence
     /// as [`Self::publish_adaptive_regions_parallel_verified`]. Metrics never
@@ -1958,9 +1819,8 @@ impl<I: StorageIo> ContainerRepository<I> {
     /// Encodes adaptive Compression Regions while preserving Chunk identities
     /// already computed by the ingest stage.
     ///
-    /// Publication trusts these identities as prior writer work and samples
-    /// stored bytes before the Container name can become visible. Ordinary
-    /// reads, recovery, and scrub independently recompute them.
+    /// Publication carries these identities from the writer. Reads of stored
+    /// payloads, recovery and scrub independently recompute them.
     ///
     /// # Errors
     ///
@@ -1975,80 +1835,6 @@ impl<I: StorageIo> ContainerRepository<I> {
         let encode_cpu_started = process_cpu_time();
         let encoded =
             SealedContainer::encode_prehashed_adaptive_regions_parallel_profiled_with_gate(
-                container_id,
-                container_generation,
-                regions,
-                workers,
-                IncompressibilityGatePolicy::Off,
-            )?;
-        let encode_wall = encode_wall_started.elapsed();
-        let encode_process_cpu = process_cpu_elapsed(encode_cpu_started);
-        let incompressibility_gate = encoded.metrics();
-        let (sealed, publication) = encoded.into_aligned_publication_parts();
-        Ok(PreparedAdaptiveContainer {
-            container_id,
-            container_generation,
-            sealed,
-            publication,
-            encode_wall,
-            encode_process_cpu,
-            incompressibility_gate,
-        })
-    }
-
-    /// Encodes prehashed regions that already own one contiguous decoded
-    /// buffer, avoiding another full input materialization before compression.
-    ///
-    /// # Errors
-    ///
-    /// Returns format, compression, allocation, or worker failures.
-    pub fn prepare_prehashed_contiguous_regions_parallel(
-        container_id: ContainerId,
-        container_generation: u64,
-        regions: &[PrehashedContiguousRegion<'_>],
-        workers: NonZeroUsize,
-    ) -> Result<PreparedAdaptiveContainer, StoreError> {
-        let encode_wall_started = Instant::now();
-        let encode_cpu_started = process_cpu_time();
-        let encoded =
-            SealedContainer::encode_prehashed_contiguous_regions_parallel_profiled_with_gate(
-                container_id,
-                container_generation,
-                regions,
-                workers,
-                IncompressibilityGatePolicy::Off,
-            )?;
-        let encode_wall = encode_wall_started.elapsed();
-        let encode_process_cpu = process_cpu_elapsed(encode_cpu_started);
-        let incompressibility_gate = encoded.metrics();
-        let (sealed, publication) = encoded.into_aligned_publication_parts();
-        Ok(PreparedAdaptiveContainer {
-            container_id,
-            container_generation,
-            sealed,
-            publication,
-            encode_wall,
-            encode_process_cpu,
-            incompressibility_gate,
-        })
-    }
-
-    /// Encodes an ordered mixture of borrowed and already-materialized
-    /// prehashed regions.
-    ///
-    /// # Errors
-    ///
-    /// Returns format, compression, allocation, or worker failures.
-    pub fn prepare_mixed_prehashed_adaptive_regions_parallel(
-        container_id: ContainerId,
-        container_generation: u64,
-        regions: &[PrehashedAdaptiveRegion<'_>],
-        workers: NonZeroUsize,
-    ) -> Result<PreparedAdaptiveContainer, StoreError> {
-        let encode_wall_started = Instant::now();
-        let encode_cpu_started = process_cpu_time();
-        let encoded =
-            SealedContainer::encode_mixed_prehashed_adaptive_regions_parallel_profiled_with_gate(
                 container_id,
                 container_generation,
                 regions,
@@ -2144,11 +1930,11 @@ impl<I: StorageIo> ContainerRepository<I> {
     }
 
     /// Durably publishes one prepared adaptive Container and returns complete
-    /// writer-image evidence plus storage-sampling phase metrics.
+    /// writer-image evidence and phase timings.
     ///
     /// # Errors
     ///
-    /// Returns publication I/O, durability, sampling, or integrity failures.
+    /// Returns publication I/O, durability, or integrity failures.
     ///
     /// # Panics
     ///
@@ -2175,7 +1961,7 @@ impl<I: StorageIo> ContainerRepository<I> {
     ///
     /// # Errors
     ///
-    /// Returns publication I/O, durability, sampling, or integrity failures.
+    /// Returns publication I/O, durability, or integrity failures.
     ///
     /// # Panics
     ///
@@ -2237,7 +2023,6 @@ impl<I: StorageIo> ContainerRepository<I> {
         publication: VerifiedContainerPublication,
         placement: ContainerPlacement,
     ) -> Result<VerifiedContainerPublication, StoreError> {
-        let building = BuildingContainerHeader::new(container_id, container_generation)?.encode();
         let temporary_name = temporary_name(container_id);
         let published_name = published_name(container_id);
         let sealed_length =
@@ -2246,22 +2031,22 @@ impl<I: StorageIo> ContainerRepository<I> {
             sealed_length <= MAX_CONTAINER_BYTES,
             "ASSERT: the format writer returned an oversized container"
         );
-        let retained_image = (ReadIntentScope::current() == ReadIntent::Demand
-            && sealed_length <= GC_FILL_COMPACTION_PHYSICAL_MAX_BYTES)
-            .then(|| sealed.as_ref().to_vec());
+        let header = publication.header();
+        if header.container_id() != container_id
+            || header.container_generation() != container_generation
+            || header.layout().file_length != sealed_length
+        {
+            return Err(StoreError::PublishVerificationMismatch);
+        }
+        let retained_image = (sealed_length <= GC_FILL_COMPACTION_PHYSICAL_MAX_BYTES
+            && self.container_images.may_fit(sealed_length))
+        .then(|| sealed.as_ref().to_vec());
         let retained_descriptor = sealed_descriptor(sealed.as_ref(), sealed_length)
             .filter(|descriptor| descriptor.container_id() == container_id);
 
         let published = self
             .storage
             .publish_owned_container(OwnedContainerPublication {
-                container_id,
-                container_generation,
-                building_header: {
-                    let mut aligned = AlignedContainerBytes::zeroed(HEADER_BYTES);
-                    aligned.copy_from_slice(&building);
-                    aligned
-                },
                 sealed,
                 publication,
                 temporary_name,
@@ -2299,25 +2084,10 @@ impl<I: StorageIo> ContainerRepository<I> {
             }
             return Ok(verified);
         }
-        if !self.storage.exists(&temporary_name)? {
-            self.storage.create_new(&temporary_name)?;
-        }
-        let building = BuildingContainerHeader::new(container_id, container_generation)?.encode();
-        let sealed_length =
-            u64::try_from(sealed.len()).expect("ASSERT: a Container image length fits u64");
-        assert!(
-            sealed_length <= MAX_CONTAINER_BYTES,
-            "ASSERT: resumable GC publication cannot exceed the Container format limit"
-        );
-        self.storage.write_at(&temporary_name, 0, &building)?;
-        self.storage.write_at(
-            &temporary_name,
-            u64::try_from(HEADER_BYTES).expect("ASSERT: format Header size fits u64"),
-            &sealed[HEADER_BYTES..],
-        )?;
-        self.storage
-            .write_at(&temporary_name, 0, &sealed[..HEADER_BYTES])?;
-        self.storage.set_len(&temporary_name, sealed_length)?;
+        immutable_write::write_or_resume_image(&self.storage, &temporary_name, sealed)?;
+        // Relocation can retire the victim. Verify the replacement against
+        // fresh storage before allowing deletion of its previous source.
+        let _independent = ReadIntentScope::enter(ReadIntent::Independent);
         let reread = self.storage.read(&temporary_name)?;
         let verified = SealedContainer::decode(&reread)?;
         if reread != sealed
@@ -2723,10 +2493,19 @@ impl<I: StorageIo> ContainerRepository<I> {
         candidate: ExactIndexEntry,
         payload_intent: ReadIntent,
     ) -> Result<VerifiedChunkRead, StoreError> {
+        self.read_verified_candidate_via(candidate, || {
+            self.read_candidate_record_with_intent(candidate, payload_intent)
+        })
+    }
+
+    fn read_verified_candidate_via(
+        &self,
+        candidate: ExactIndexEntry,
+        load: impl FnOnce() -> Result<(SealedContainerDescriptor, Vec<u8>), StoreError>,
+    ) -> Result<VerifiedChunkRead, StoreError> {
         if candidate.transition() != ExactLocationTransition::Active {
             return Err(StoreError::ExactLocationMismatch);
         }
-        let descriptor = self.read_candidate_descriptor(candidate)?;
         let join = self
             .record_reads
             .coordinate(RecordReadCoordinator::key(candidate));
@@ -2735,10 +2514,8 @@ impl<I: StorageIo> ContainerRepository<I> {
                 RecordReadCoordinator::wait(&flight).ok_or(StoreError::ExactLocationMismatch)?;
             return verified_record_read(candidate, &payloads);
         }
-        let encoded = {
-            let _payload = ReadIntentScope::enter(payload_intent);
-            Arc::new(self.read_candidate_record_with_descriptor(candidate, descriptor)?)
-        };
+        let (descriptor, encoded) = load()?;
+        let encoded = Arc::new(encoded);
         let verified = descriptor
             .decode_owned_candidate_payloads(&[candidate], &encoded, 0..encoded.len())
             .map_err(map_exact_location_error)?;
@@ -2747,68 +2524,6 @@ impl<I: StorageIo> ContainerRepository<I> {
             leader.complete(Arc::clone(&payloads));
         }
         verified_record_read(candidate, &payloads)
-    }
-
-    /// Resolves one codec-3 target after its named Base was independently
-    /// decoded and verified by the caller.
-    ///
-    /// The target record and Exact coordinates are paired again here. A wrong
-    /// Base identity, a stale target Location, or any reconstruction mismatch
-    /// returns no bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns Container I/O/integrity failures or
-    /// [`StoreError::ExactLocationMismatch`] for any unpaired dependency or
-    /// physical coordinate.
-    pub fn read_verified_dependent_location(
-        &self,
-        candidate: ExactIndexEntry,
-        verified_base: &[u8],
-    ) -> Result<Vec<u8>, StoreError> {
-        let (descriptor, encoded_record) = self.read_candidate_record(candidate)?;
-        let record = descriptor
-            .decode_dependent_candidate(candidate, &encoded_record, verified_base)
-            .map_err(map_exact_location_error)?;
-        Ok(record.into_payload())
-    }
-
-    /// Reads one dependent target Record and the Base key it authenticates.
-    ///
-    /// Codec-5 Bases differ in length from their target (ADR 0103), so the
-    /// Base must be looked up under the Record's own length. The Record bytes
-    /// are returned for the later decode instead of being read twice.
-    fn read_dependent_target(
-        &self,
-        candidate: ExactIndexEntry,
-    ) -> Result<DependentTarget, StoreError> {
-        if candidate.transition() != ExactLocationTransition::Active {
-            return Err(StoreError::ExactLocationMismatch);
-        }
-        let descriptor = self.read_candidate_descriptor(candidate)?;
-        let encoded = self.read_candidate_record_with_descriptor(candidate, descriptor)?;
-        let dependency = descriptor
-            .dependent_candidate_dependency(candidate, &encoded)
-            .map_err(map_exact_location_error)?;
-        Ok(DependentTarget {
-            descriptor,
-            encoded,
-            dependency,
-        })
-    }
-
-    /// Returns the Base identity and length named by one ACTIVE dependent
-    /// Location after pairing its Record.
-    ///
-    /// # Errors
-    ///
-    /// Returns Container I/O/integrity failures or
-    /// [`StoreError::ExactLocationMismatch`] for an unpaired candidate.
-    pub fn dependent_location_dependency(
-        &self,
-        candidate: ExactIndexEntry,
-    ) -> Result<fastdup_format::DependentDependency, StoreError> {
-        Ok(self.read_dependent_target(candidate)?.dependency)
     }
 
     /// Reads one dependent target as the single-flight leader, or waits for
@@ -2836,25 +2551,12 @@ impl<I: StorageIo> ContainerRepository<I> {
                 RecordReadCoordinator::wait(&flight).ok_or(StoreError::ExactLocationMismatch)?;
             return verified_record_read(candidate, &payloads);
         }
-        let target = {
+        let (descriptor, encoded) = {
             let _target = target_intent.map(ReadIntentScope::enter);
-            self.read_dependent_target(candidate)?
+            self.read_candidate_record(candidate)?
         };
-        let verified_base =
-            resolve_base(target.dependency).ok_or(StoreError::ExactLocationMismatch)?;
-        if target.dependency.chunk_id() != verified_base.chunk_id()
-            || u64::try_from(verified_base.len())
-                != Ok(u64::from(target.dependency.logical_length()))
-        {
-            return Err(StoreError::ExactLocationMismatch);
-        }
-        let record = target
-            .descriptor
-            .decode_dependent_candidate_with_verified_base(
-                candidate,
-                &target.encoded,
-                &verified_base,
-            )
+        let record = descriptor
+            .decode_dependent_candidate_resolving_base(candidate, &encoded, resolve_base)
             .map_err(map_exact_location_error)?;
         let payloads = Arc::new(vec![record.into_verified_payload()]);
         if let CoordinatedRecordRead::Leader(leader) = join {
@@ -2870,9 +2572,76 @@ impl<I: StorageIo> ContainerRepository<I> {
         if candidate.transition() != ExactLocationTransition::Active {
             return Err(StoreError::ExactLocationMismatch);
         }
+        self.read_candidate_record_with_intent(candidate, ReadIntentScope::current())
+    }
+
+    fn read_candidate_record_with_intent(
+        &self,
+        candidate: ExactIndexEntry,
+        payload_intent: ReadIntent,
+    ) -> Result<(SealedContainerDescriptor, Vec<u8>), StoreError> {
+        if read_intent::independent() || payload_intent == ReadIntent::Independent {
+            let id = candidate.location().container_id();
+            let name = published_name(id);
+            let file = self.storage.open_independent(&name)?;
+            let descriptor = Self::fresh_descriptor(id, &file)?;
+            return Self::read_fresh_record(candidate, descriptor, &file);
+        }
         let descriptor = self.read_candidate_descriptor(candidate)?;
-        let encoded_record = self.read_candidate_record_with_descriptor(candidate, descriptor)?;
-        Ok((descriptor, encoded_record))
+        let _payload = ReadIntentScope::enter(payload_intent);
+        let range = descriptor
+            .record_range(candidate)
+            .map_err(map_exact_location_error)?;
+        let bytes = self.storage.read_exact_at(
+            &published_name(candidate.location().container_id()),
+            range.offset(),
+            range.length(),
+        )?;
+        Ok((descriptor, bytes))
+    }
+
+    fn read_fresh_record(
+        candidate: ExactIndexEntry,
+        descriptor: SealedContainerDescriptor,
+        file: &IndependentObject<'_>,
+    ) -> Result<(SealedContainerDescriptor, Vec<u8>), StoreError> {
+        let range = descriptor
+            .record_range(candidate)
+            .map_err(map_exact_location_error)?;
+        Ok((descriptor, file.read_at(range.offset(), range.length())?))
+    }
+
+    fn fresh_descriptor(
+        id: ContainerId,
+        file: &IndependentObject<'_>,
+    ) -> Result<SealedContainerDescriptor, StoreError> {
+        Self::decode_envelope(id, file.logical_len(), |offset, length| {
+            file.read_at(offset, length)
+        })
+    }
+
+    fn decode_envelope(
+        id: ContainerId,
+        actual_length: u64,
+        read: impl Fn(u64, usize) -> io::Result<Vec<u8>>,
+    ) -> Result<SealedContainerDescriptor, StoreError> {
+        if !(HEADER_BYTES as u64 + FOOTER_BYTES..=MAX_CONTAINER_BYTES).contains(&actual_length)
+            || !actual_length.is_multiple_of(FOOTER_BYTES)
+        {
+            return Err(StoreError::Format(FormatError::InvalidContainerLength(
+                usize::try_from(actual_length).unwrap_or(usize::MAX),
+            )));
+        }
+        let footer = read(
+            actual_length - FOOTER_BYTES,
+            usize::try_from(FOOTER_BYTES).map_err(|_| FormatError::ArithmeticOverflow)?,
+        )?;
+        let header = read(0, HEADER_BYTES)?;
+        let descriptor = SealedContainerDescriptor::decode(&header, &footer, actual_length)?;
+        if descriptor.container_id() != id {
+            return Err(StoreError::ExactLocationMismatch);
+        }
+        Ok(descriptor)
     }
 
     fn read_candidate_descriptor(
@@ -2896,60 +2665,13 @@ impl<I: StorageIo> ContainerRepository<I> {
                 return Ok(descriptor);
             }
         }
-        let descriptor = {
-            let actual_length = self.storage.object_len(&name)?;
-            let minimum_length = u64::try_from(HEADER_BYTES)
-                .map_err(|_| FormatError::ArithmeticOverflow)?
-                .checked_add(FOOTER_BYTES)
-                .ok_or(FormatError::ArithmeticOverflow)?;
-            if actual_length < minimum_length
-                || actual_length > MAX_CONTAINER_BYTES
-                || !actual_length.is_multiple_of(FOOTER_BYTES)
-            {
-                return Err(StoreError::Format(FormatError::InvalidContainerLength(
-                    usize::try_from(actual_length).unwrap_or(usize::MAX),
-                )));
-            }
-            let footer_offset = actual_length
-                .checked_sub(FOOTER_BYTES)
-                .ok_or(FormatError::ArithmeticOverflow)?;
-            let footer = self.storage.read_exact_at(
-                &name,
-                footer_offset,
-                usize::try_from(FOOTER_BYTES).map_err(|_| FormatError::ArithmeticOverflow)?,
-            )?;
-            let header = self.storage.read_exact_at(&name, 0, HEADER_BYTES)?;
-            let descriptor = SealedContainerDescriptor::decode(&header, &footer, actual_length)?;
-            self.descriptors.insert(location.container_id(), descriptor);
-            descriptor
-        };
+        let descriptor = Self::decode_envelope(
+            location.container_id(),
+            self.storage.object_len(&name)?,
+            |offset, length| self.storage.read_exact_at(&name, offset, length),
+        )?;
+        self.descriptors.insert(location.container_id(), descriptor);
         Ok(descriptor)
-    }
-
-    fn read_candidate_record_with_descriptor(
-        &self,
-        candidate: ExactIndexEntry,
-        descriptor: SealedContainerDescriptor,
-    ) -> Result<Vec<u8>, StoreError> {
-        if candidate.transition() != ExactLocationTransition::Active {
-            return Err(StoreError::ExactLocationMismatch);
-        }
-        let location = candidate.location();
-        if descriptor.container_id() != location.container_id()
-            || descriptor.container_generation() != location.container_generation()
-        {
-            return Err(StoreError::ExactLocationMismatch);
-        }
-        let range = descriptor
-            .record_range(candidate)
-            .map_err(map_exact_location_error)?;
-        self.storage
-            .read_exact_at(
-                &published_name(location.container_id()),
-                range.offset(),
-                range.length(),
-            )
-            .map_err(StoreError::from)
     }
 
     /// Attempts one bounded persistent Exact-Index lookup without falling back
@@ -3037,8 +2759,7 @@ impl<I: StorageIo> ContainerRepository<I> {
             &lookup,
             chunk_id,
             index_length,
-            Some(cache),
-            ReadIntent::Scan,
+            CandidateRead::VerifyLocation(cache),
         );
         let Some((entry, read)) = verified else {
             return Ok(None);
@@ -3102,23 +2823,6 @@ impl<I: StorageIo> ContainerRepository<I> {
         logical_length: u64,
         cache: Option<&VerifiedReadCache>,
     ) -> Option<(ExactIndexEntry, VerifiedChunkRead)> {
-        self.find_verified_candidate_payload_with_intent(
-            index,
-            chunk_id,
-            logical_length,
-            cache,
-            ReadIntentScope::current(),
-        )
-    }
-
-    fn find_verified_candidate_payload_with_intent<J: StorageIo>(
-        &self,
-        index: &ActivatedExactIndex<J>,
-        chunk_id: fastdup_format::ChunkId,
-        logical_length: u64,
-        cache: Option<&VerifiedReadCache>,
-        payload_intent: ReadIntent,
-    ) -> Option<(ExactIndexEntry, VerifiedChunkRead)> {
         let Ok(index_length) = u32::try_from(logical_length) else {
             return None;
         };
@@ -3130,8 +2834,7 @@ impl<I: StorageIo> ContainerRepository<I> {
             &lookup,
             chunk_id,
             index_length,
-            cache,
-            payload_intent,
+            CandidateRead::AfterMiss(cache),
         )
     }
 
@@ -3141,9 +2844,13 @@ impl<I: StorageIo> ContainerRepository<I> {
         lookup: &ExactIndexLookup,
         chunk_id: fastdup_format::ChunkId,
         index_length: u32,
-        cache: Option<&VerifiedReadCache>,
-        payload_intent: ReadIntent,
+        read: CandidateRead<'_>,
     ) -> Option<(ExactIndexEntry, VerifiedChunkRead)> {
+        let (cache, payload_intent) = match read {
+            CandidateRead::AfterMiss(cache) => (cache, ReadIntentScope::current()),
+            CandidateRead::VerifyLocation(cache) => (Some(cache), ReadIntent::Scan),
+        };
+        let mut cached = None;
         let mut seen_locations: [Option<ExactIndexLocation>; MAX_EXACT_LOOKUP_CANDIDATES] =
             [None; MAX_EXACT_LOOKUP_CANDIDATES];
         let mut seen_count = 0_usize;
@@ -3176,11 +2883,19 @@ impl<I: StorageIo> ContainerRepository<I> {
                 break;
             }
             attempted += 1;
-            if let Some(payload) = cache
-                .and_then(|cache| cache.get(chunk_id, u64::from(index_length)))
+            if attempted == 1
+                && let CandidateRead::VerifyLocation(cache) = read
+            {
+                cached = cache.get(chunk_id, u64::from(index_length));
+            }
+            if let Some(payload) = cached
+                .as_ref()
                 .filter(|payload| payload.matches_independent_candidate(candidate))
             {
-                return Some((candidate, VerifiedChunkRead::single(payload, Vec::new())));
+                return Some((
+                    candidate,
+                    VerifiedChunkRead::single(payload.clone(), Vec::new()),
+                ));
             }
             let verified = if location.dependency_id() == [0; 32] {
                 self.read_verified_location_payload_with_intent(candidate, payload_intent)
@@ -3296,51 +3011,35 @@ impl<I: StorageIo> ContainerRepository<I> {
         payload_intent: ReadIntent,
         before_backend_read: &mut dyn FnMut() -> bool,
     ) -> Option<VerifiedChunkRead> {
-        let mut seen_locations: [Option<ExactIndexLocation>; MAX_EXACT_LOOKUP_CANDIDATES] =
-            [None; MAX_EXACT_LOOKUP_CANDIDATES];
-        let mut seen_count = 0_usize;
-        let mut attempted = 0_u8;
-        for candidate in lookup.candidates().iter().copied() {
-            assert_eq!(
-                candidate.chunk_id(),
-                chunk_id,
-                "ASSERT: Base Exact lookup returned a different Chunk ID"
-            );
-            assert_eq!(
-                candidate.logical_length(),
-                logical_length,
-                "ASSERT: Base Exact lookup returned a different logical length"
-            );
-            let location = candidate.location();
-            if seen_locations[..seen_count].contains(&Some(location)) {
-                continue;
-            }
-            assert!(
-                seen_count < seen_locations.len(),
-                "ASSERT: bounded Base lookup returned more candidates than its hard limit"
-            );
-            seen_locations[seen_count] = Some(location);
-            seen_count += 1;
-            if candidate.transition() != ExactLocationTransition::Active
-                || location.dependency_id() != [0; 32]
-            {
-                continue;
-            }
-            if attempted == 2 {
-                break;
-            }
-            attempted += 1;
-            if let Some(payload) = cache
-                .and_then(|cache| cache.get(chunk_id, u64::from(logical_length)))
-                .filter(|payload| payload.matches_independent_candidate(candidate))
-            {
-                return Some(VerifiedChunkRead::single(payload, Vec::new()));
-            }
+        // A single logical payload may have several current encodings. Check
+        // all eligible warm alternatives before paying for the first cold one.
+        let eligible = lookup.independent_bases(chunk_id, logical_length);
+        eligible[0]?;
+        if let Some(cache) = cache
+            && let Some(payload) = cache.get(chunk_id, u64::from(logical_length))
+            && eligible.iter().flatten().any(|&candidate| {
+                // Writer bytes are content-verified but do not by themselves
+                // prove storage. An earlier independent read of this exact
+                // physical candidate can supply the missing evidence.
+                payload.matches_independent_candidate(candidate)
+                    || cache.has_verified_location(candidate)
+            })
+        {
+            return Some(VerifiedChunkRead::single(payload, Vec::new()));
+        }
+        // A verified decoded group is the demand representation. Let the
+        // raw 4 KiB pages supply hits or fill unused capacity, but never let
+        // this second copy evict the query index or another verified Base.
+        let raw_intent = if cache.is_some() && payload_intent == ReadIntent::Demand {
+            ReadIntent::Scan
+        } else {
+            payload_intent
+        };
+        for candidate in eligible.into_iter().flatten() {
             if !before_backend_read() {
                 continue;
             }
-            if let Ok(read) =
-                self.read_verified_location_payload_with_intent(candidate, payload_intent)
+            if let Ok(read) = self.read_verified_location_payload_with_intent(candidate, raw_intent)
             {
                 if let Some(cache) = cache
                     && payload_intent == ReadIntent::Demand
@@ -3514,8 +3213,7 @@ impl<I: StorageIo> ContainerRepository<I> {
             Some(index) if !batch_keys.is_empty() => index
                 .lookup_transitions_batch(&batch_keys)
                 .ok()
-                .map(|lookups| batch_keys.iter().copied().zip(lookups).collect())
-                .unwrap_or_default(),
+                .map_or_default(|lookups| batch_keys.iter().copied().zip(lookups).collect()),
             _ => std::collections::HashMap::new(),
         };
         let mut lookup_scratch = Vec::new();
@@ -3750,11 +3448,15 @@ impl<I: StorageIo> ContainerRepository<I> {
                 group_start = batch_end;
                 continue;
             };
-            let Ok(encoded_batch) = self.storage.read_exact_at(
-                &published_name(location.container_id()),
-                first_range.offset(),
-                combined_length,
-            ) else {
+            let name = published_name(location.container_id());
+            let batch = if cache.is_some() {
+                self.storage
+                    .read_record_at(&name, first_range.offset(), combined_length)
+            } else {
+                self.storage
+                    .read_exact_at(&name, first_range.offset(), combined_length)
+            };
+            let Ok(encoded_batch) = batch else {
                 group_start = batch_end;
                 continue;
             };
@@ -4498,7 +4200,12 @@ impl<I: StorageIo> ContainerRepository<I> {
                 .collect::<Result<Vec<_>, StoreError>>()
                 .map_err(E::from)?;
             for publication in decoded {
-                add_publication_to_audit_summary(&mut summary, &publication).map_err(E::from)?;
+                add_to_audit_summary(
+                    &mut summary,
+                    publication.header(),
+                    publication.locations().len(),
+                )
+                .map_err(E::from)?;
                 visitor(&publication)?;
             }
         }
@@ -4593,7 +4300,8 @@ impl<I: StorageIo> ContainerRepository<I> {
                 .collect::<Result<Vec<_>, StoreError>>()
                 .map_err(E::from)?;
             for container in decoded {
-                add_container_to_audit_summary(&mut summary, &container).map_err(E::from)?;
+                add_to_audit_summary(&mut summary, container.header(), container.chunk_count())
+                    .map_err(E::from)?;
                 visitor(&container)?;
             }
         }
@@ -4611,58 +4319,16 @@ impl<I: StorageIo> ContainerRepository<I> {
     pub const fn storage(&self) -> &I {
         &self.storage
     }
-
-    #[must_use]
-    pub fn into_storage(self) -> I {
-        self.storage
-    }
 }
 
 fn publish_owned_container_synchronously<I: StorageIo + ?Sized>(
     storage: &I,
     publication: OwnedContainerPublication,
 ) -> Result<VerifiedContainerPublication, StoreError> {
-    let (
-        container_id,
-        container_generation,
-        building_header,
-        sealed,
-        verified,
-        temporary_name,
-        published_name,
-    ) = publication.into_parts();
-    let sealed_length =
-        u64::try_from(sealed.len()).expect("ASSERT: a Container image length fits u64");
-    assert!(
-        sealed_length <= MAX_CONTAINER_BYTES,
-        "ASSERT: owned publication cannot exceed the Container format limit"
-    );
-    assert!(
-        sealed.len() > HEADER_BYTES,
-        "ASSERT: a sealed Container includes its body and Footer"
-    );
-
-    storage.create_new(&temporary_name)?;
-    storage.write_at(&temporary_name, 0, &building_header[..])?;
-    storage.write_at(
-        &temporary_name,
-        u64::try_from(HEADER_BYTES).expect("ASSERT: format Header size fits u64"),
-        &sealed[HEADER_BYTES..],
-    )?;
-    storage.write_at(&temporary_name, 0, &sealed[..HEADER_BYTES])?;
-    storage.set_len(&temporary_name, sealed_length)?;
-    if storage.object_len(&temporary_name)? != sealed_length {
-        return Err(StoreError::PublishVerificationMismatch);
-    }
-    for range in publication_sample_ranges(sealed.len())? {
-        let sample = storage.read_exact_at(&temporary_name, range.offset(), range.length())?;
-        verify_publication_sample(&sealed, range, &sample)?;
-    }
-    if verified.header().container_id() != container_id
-        || verified.header().container_generation() != container_generation
-    {
-        return Err(StoreError::PublishVerificationMismatch);
-    }
+    let (sealed, verified, temporary_name, published_name) = publication.into_parts();
+    // A temporary name never participates in recovery. The complete writer
+    // image already includes its final checksums and paired Location evidence.
+    storage.create_new_unpublished_image(&temporary_name, &sealed)?;
     storage.sync_file(&temporary_name)?;
     storage.publish_noreplace(&temporary_name, &published_name)?;
     storage.sync_root()?;
@@ -4707,8 +4373,19 @@ pub fn write_locked_control_record(file: &File, bytes: &[u8]) -> io::Result<()> 
 }
 
 fn storage_identity(file: &File, name: &str, revision: u64) -> io::Result<[u8; 32]> {
+    Ok(storage_identity_from_metadata(
+        &file.metadata()?,
+        name,
+        revision,
+    ))
+}
+
+fn storage_identity_from_metadata(
+    metadata: &std::fs::Metadata,
+    name: &str,
+    revision: u64,
+) -> [u8; 32] {
     use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata()?;
     let mut identity = blake3::Hasher::new();
     identity.update(name.as_bytes());
     identity.update(&revision.to_le_bytes());
@@ -4723,7 +4400,21 @@ fn storage_identity(file: &File, name: &str, revision: u64) -> io::Result<[u8; 3
     ] {
         identity.update(&value);
     }
-    Ok(*identity.finalize().as_bytes())
+    *identity.finalize().as_bytes()
+}
+
+/// One observation per operation. Never retain the stat result across reads:
+/// an external change or a failed concurrent mutation must invalidate reuse.
+struct FileReadSnapshot<'a> {
+    metadata: std::fs::Metadata,
+    layout: direct_io::Layout,
+    pages: Option<PageIdentity<'a>>,
+}
+
+struct PageIdentity<'a> {
+    cache: &'a ReadCacheNamespace,
+    access: FileAccess,
+    identity: [u8; 32],
 }
 
 fn cached_file_layout(
@@ -4731,37 +4422,72 @@ fn cached_file_layout(
     name: &str,
     registry: &ImmutableFileRegistry,
 ) -> io::Result<direct_io::Layout> {
+    Ok(read_snapshot(file, name, registry, None)?.layout)
+}
+
+fn read_snapshot<'a>(
+    file: &File,
+    name: &str,
+    registry: &'a ImmutableFileRegistry,
+    access: Option<&FileAccess>,
+) -> io::Result<FileReadSnapshot<'a>> {
     if read_intent::independent() || name.starts_with("reduction-head.") {
-        return direct_io::layout(file);
+        let metadata = file.metadata()?;
+        let (layout, _) = direct_io::layout_with_metadata(file, &metadata)?;
+        return Ok(FileReadSnapshot {
+            metadata,
+            layout,
+            pages: None,
+        });
     }
-    let access = registry.access(name)?;
+    let access = match access {
+        Some(access) => Arc::clone(access),
+        None => registry.access(name)?,
+    };
+    // Capture the revision before observing the inode. Never admit a span
+    // under the new revision when a write races layout discovery or I/O.
+    let revision = access.revision();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let identity = storage_identity_from_metadata(&metadata, name, revision);
     let key = ReadCacheKey {
-        identity: storage_identity(file, name, access.revision())?,
+        identity,
         ordinal: u64::MAX,
     };
     let cache = registry
         .range_cache
         .get_or_init(|| ReadCacheNamespace::system(ReadCacheClass::StorageRange));
-    if let Some(layout) = cache.get::<CachedFileLayout>(key) {
-        return Ok(layout.layout);
-    }
-    let layout = cache.coalesce(key, || {
-        if let Some(layout) = cache.get::<CachedFileLayout>(key) {
-            return Ok(layout);
-        }
-        let layout = Arc::new(CachedFileLayout {
-            layout: direct_io::layout(file)?,
-            _access: access,
-        });
-        cache.insert(
-            key,
-            Arc::clone(&layout),
-            (size_of::<CachedFileLayout>() + size_of::<FileAccessState>()) as u64,
-            8192,
-        );
-        Ok(layout)
-    })?;
-    Ok(layout.layout)
+    let layout = if let Some(layout) = cache.get::<CachedFileLayout>(key) {
+        layout
+    } else {
+        cache.coalesce(key, || {
+            if let Some(layout) = cache.peek::<CachedFileLayout>(key) {
+                return Ok(layout);
+            }
+            let layout = Arc::new(CachedFileLayout {
+                layout: direct_io::layout_with_metadata(file, &metadata)?.0,
+                _access: Arc::clone(&access),
+            });
+            cache.insert(
+                key,
+                Arc::clone(&layout),
+                (size_of::<CachedFileLayout>() + size_of::<FileAccessState>()) as u64,
+                8192,
+            );
+            Ok(layout)
+        })?
+    };
+    Ok(FileReadSnapshot {
+        layout: layout.layout,
+        metadata,
+        pages: Some(PageIdentity {
+            cache,
+            access,
+            identity,
+        }),
+    })
 }
 
 fn remember_file_layout(
@@ -4793,85 +4519,120 @@ fn remember_file_layout(
     Ok(())
 }
 
-fn read_cached_file_range(
-    file: &File,
-    name: &str,
-    registry: &ImmutableFileRegistry,
-    counters: Option<&metadata_read_telemetry::MetadataReadCounters>,
-    offset: u64,
-    length: usize,
-    mode: usize,
-) -> io::Result<Vec<u8>> {
-    const PAGE: u64 = 4096;
-    const MERGE_GAP_PAGES: u64 = 16;
-    let access = registry.access(name)?;
-    let revision = access.revision();
-    let layout = cached_file_layout(file, name, registry)?;
-    if !immutable_storage_name(name) || read_intent::independent() || length == 0 {
-        let span = metadata_read_telemetry::ReadSpan::start(counters, name, mode, Some(length));
-        let result = direct_io::read_with_layout(file, layout, offset, length);
-        span.finish(&result);
-        return result;
-    }
-    let end = offset
-        .checked_add(length as u64)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    if end > layout.length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    let identity = storage_identity(file, name, revision)?;
-    let cache = registry
-        .range_cache
-        .get_or_init(|| ReadCacheNamespace::system(ReadCacheClass::StorageRange));
-    let first = offset / PAGE;
-    let last = end.div_ceil(PAGE);
-    // One lookup per page. Keep every hit even when a later page is missing:
-    // reading back already cached pages from storage is exactly the reread
-    // this cache exists to avoid.
-    let mut sources: Vec<Option<RangeSource>> = (first..last)
-        .map(|ordinal| {
-            cache
-                .get::<StoragePage>(ReadCacheKey { identity, ordinal })
-                .map(RangeSource::Page)
-        })
-        .collect();
-    if sources.iter().all(Option::is_some) {
-        return assemble_range(&sources, first, offset, end);
-    }
-    // Merge missing pages into spans, tolerating small hit gaps: one slightly
-    // larger aligned read beats several small reads on the HDD Data Tier.
-    let mut missing: Vec<(u64, u64)> = Vec::new();
-    for (index, ordinal) in (first..last).enumerate() {
-        if sources[index].is_some() {
-            continue;
-        }
-        match missing.last_mut() {
-            Some(span) if ordinal <= span.1 + 1 + MERGE_GAP_PAGES => span.1 = ordinal,
-            _ => missing.push((ordinal, ordinal)),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeRead {
+    Exact,
+    Record,
+    File,
+    Structure,
+    Lease,
+}
+
+impl RangeRead {
+    fn telemetry_mode(self) -> usize {
+        match self {
+            Self::Exact | Self::Record => 0,
+            Self::File => 1,
+            Self::Structure => 2,
+            Self::Lease => 3,
         }
     }
-    for (span_first, span_last) in missing {
-        let filler = RangeSpanFiller {
-            file,
-            name,
-            counters,
-            mode,
+}
+
+impl FileReadSnapshot<'_> {
+    fn read(
+        self,
+        file: &File,
+        name: &str,
+        counters: Option<&metadata_read_telemetry::MetadataReadCounters>,
+        offset: u64,
+        length: usize,
+        kind: RangeRead,
+    ) -> io::Result<Vec<u8>> {
+        const PAGE: u64 = 4096;
+        const MERGE_GAP_PAGES: u64 = 16;
+        let mode = kind.telemetry_mode();
+        let Self {
+            metadata,
             layout,
-            access: access.clone(),
+            pages,
+        } = self;
+        // The verified cache owns reuse of complete Records across offsets and
+        // files. Small Records can still share a physical page with their neighbors.
+        // Layouts and structural reads retain their separate cache entries.
+        let Some(PageIdentity {
             cache,
+            access,
             identity,
-            first,
+        }) = pages.filter(|_| {
+            length != 0
+                && (kind != RangeRead::Record || length as u64 <= PAGE)
+                && immutable_storage_name(name)
+        })
+        else {
+            let span = metadata_read_telemetry::ReadSpan::start(counters, name, mode, Some(length));
+            let result = direct_io::read_with_metadata(file, &metadata, layout, offset, length);
+            span.finish(&result);
+            return result;
         };
-        filler.fill(span_first, span_last, &mut sources)?;
+        let end = offset
+            .checked_add(length as u64)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if end > layout.length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let first = offset / PAGE;
+        let last = end.div_ceil(PAGE);
+        // One lookup per page. Keep every hit even when a later page is missing:
+        // reading back already cached pages from storage is exactly the reread
+        // this cache exists to avoid.
+        let mut sources: Vec<Option<RangeSource>> = (first..last)
+            .map(|ordinal| {
+                cache
+                    .get::<StoragePage>(ReadCacheKey { identity, ordinal })
+                    .map(RangeSource::Page)
+            })
+            .collect();
+        if sources.iter().all(Option::is_some) {
+            return assemble_range(&sources, first, offset, end);
+        }
+        // Merge missing pages into spans, tolerating small hit gaps: one slightly
+        // larger aligned read beats several small reads on the HDD Data Tier.
+        let mut missing: Vec<(u64, u64)> = Vec::new();
+        for (index, ordinal) in (first..last).enumerate() {
+            if sources[index].is_some() {
+                continue;
+            }
+            match missing.last_mut() {
+                Some(span) if ordinal <= span.1 + 1 + MERGE_GAP_PAGES => span.1 = ordinal,
+                _ => missing.push((ordinal, ordinal)),
+            }
+        }
+        for (span_first, span_last) in missing {
+            let filler = RangeSpanFiller {
+                file,
+                metadata: &metadata,
+                name,
+                counters,
+                mode,
+                layout,
+                access: access.clone(),
+                cache,
+                identity,
+                first,
+            };
+            filler.fill(span_first, span_last, &mut sources)?;
+        }
+        if sources.iter().any(Option::is_none) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        assemble_range(&sources, first, offset, end)
     }
-    if sources.iter().any(Option::is_none) {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    assemble_range(&sources, first, offset, end)
 }
 
 struct RangeSpanFiller<'a> {
     file: &'a File,
+    metadata: &'a std::fs::Metadata,
     name: &'a str,
     counters: Option<&'a metadata_read_telemetry::MetadataReadCounters>,
     mode: usize,
@@ -4910,7 +4671,8 @@ impl RangeSpanFiller<'_> {
                 self.mode,
                 Some(length),
             );
-            let result = direct_io::read_with_layout(self.file, self.layout, start, length);
+            let result =
+                direct_io::read_with_metadata(self.file, self.metadata, self.layout, start, length);
             span_guard.finish(&result);
             let owner = Arc::new(result?);
             let values = (span_first..=span_last)
@@ -5103,8 +4865,8 @@ impl FsStorageIo {
         Ok(self.root.join(name))
     }
 
-    /// Opens a bounded read while retaining at most 128 immutable Container
-    /// descriptors per canonical root. Mutations invalidate the cache across
+    /// Opens a bounded read while retaining at most 128 idle immutable
+    /// Container descriptors across all roots. Mutations invalidate the cache across
     /// all adapters; an in-flight read alone may keep an unlinked file alive.
     ///
     /// # Errors
@@ -5113,46 +4875,62 @@ impl FsStorageIo {
     /// # Panics
     /// Panics if common cache ownership locks are poisoned.
     pub fn open_read_range(&self, name: &str, offset: u64, length: usize) -> io::Result<Arc<File>> {
+        self.open_range(name, offset, length).map(|(file, _)| file)
+    }
+
+    fn open_range(
+        &self,
+        name: &str,
+        offset: u64,
+        length: usize,
+    ) -> io::Result<(Arc<File>, FileReadSnapshot<'_>)> {
         Self::validate_name(name)?;
         let end = offset
             .checked_add(
                 u64::try_from(length).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
             )
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // Hits consult the common directory. A hit linearizes before a racing
-        // invalidation, like an already-open in-flight range read. Misses wait
-        // only for mutation of this name; no registry/cache lock spans I/O.
-        if let Some(file) = self.immutable_leases.cached(name, end)? {
-            return Ok(file);
+        let registry = &self.immutable_leases;
+        if read_intent::independent() {
+            let file = Arc::new(direct_io::open(&self.root.join(name), false)?);
+            let snapshot = read_snapshot(&file, name, registry, None)?;
+            check_read_end(end, snapshot.layout.length)?;
+            return Ok((file, snapshot));
         }
-        let access = self.immutable_leases.access(name)?;
+        let cache = registry.handle_cache();
+        let key = ImmutableFileRegistry::handle_key(name);
+        let hit = |cached: Arc<CachedReadFile>| {
+            let snapshot = read_snapshot(&cached.file, name, registry, Some(&cached.access))?;
+            check_read_end(end, snapshot.layout.length)?;
+            Ok((Arc::clone(&cached.file), snapshot))
+        };
+        // A hit owns its file even if a concurrent mutation drops the idle FD.
+        if let Some(cached) = cache.get(key) {
+            return hit(cached);
+        }
+        let access = registry.access(name)?;
         let _guard = access
             .lock()
             .map_err(|_| io::Error::other("immutable file lock is poisoned"))?;
-        if let Some(file) = self.immutable_leases.cached(name, end)? {
-            return Ok(file);
+        // A concurrent fill is not a second demand miss.
+        if let Some(cached) = cache.peek(key) {
+            return hit(cached);
         }
         let file = Arc::new(direct_io::open(&self.root.join(name), false)?);
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        let logical_length = cached_file_layout(&file, name, &self.immutable_leases)?.length;
-        check_read_end(end, logical_length)?;
-        if matches!(parse_published_name(name), Ok(Some(_)))
-            && let Some(permit) = FileHandlePermit::acquire()
-        {
-            self.immutable_leases.cache_file(
-                name,
-                CachedReadFile {
+        let snapshot = read_snapshot(&file, name, registry, Some(&access))?;
+        check_read_end(end, snapshot.layout.length)?;
+        if matches!(parse_published_name(name), Ok(Some(_))) {
+            cache.insert(
+                key,
+                Arc::new(CachedReadFile {
                     file: Arc::clone(&file),
-                    length: logical_length,
-                    _access: Arc::clone(&access),
-                    _permit: permit,
-                },
+                    access: Arc::clone(&access),
+                }),
+                size_of::<CachedReadFile>() as u64,
+                0,
             );
         }
-        Ok(file)
+        Ok((file, snapshot))
     }
 
     fn read_range(
@@ -5160,24 +4938,20 @@ impl FsStorageIo {
         name: &str,
         offset: u64,
         length: usize,
-        mode: usize,
+        kind: RangeRead,
     ) -> io::Result<Vec<u8>> {
         let opened = if length > MAX_STORAGE_RANGE_BYTES {
             Err(io::ErrorKind::InvalidInput.into())
-        } else if read_intent::independent() {
-            // The range reader obtains and checks one fresh length snapshot.
-            // Opening via open_read_range would read those same heads twice.
-            direct_io::open(&self.path(name)?, false).map(Arc::new)
         } else {
-            self.open_read_range(name, offset, length)
+            self.open_range(name, offset, length)
         };
-        let file = match opened {
-            Ok(file) => file,
+        let (file, snapshot) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 let span = metadata_read_telemetry::ReadSpan::start(
                     self.metadata_reads.as_deref(),
                     name,
-                    mode,
+                    kind.telemetry_mode(),
                     Some(length),
                 );
                 let result = Err(error);
@@ -5185,14 +4959,13 @@ impl FsStorageIo {
                 return result;
             }
         };
-        read_cached_file_range(
+        snapshot.read(
             &file,
             name,
-            &self.immutable_leases,
             self.metadata_reads.as_deref(),
             offset,
             length,
-            mode,
+            kind,
         )
     }
 
@@ -5305,8 +5078,16 @@ impl FsStorageIo {
 }
 
 impl StorageIo for FsStorageIo {
+    fn open_independent<'a>(&'a self, name: &'a str) -> io::Result<IndependentObject<'a>> {
+        self.open_fresh_object(name)
+    }
+
     fn read_structure_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        self.read_range(name, offset, length, 2)
+        self.read_range(name, offset, length, RangeRead::Structure)
+    }
+
+    fn read_record_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_range(name, offset, length, RangeRead::Record)
     }
     fn create_new(&self, name: &str) -> io::Result<()> {
         self.mutate_direct_file(name, true, |file, _| direct_io::initialize(file))
@@ -5339,33 +5120,31 @@ impl StorageIo for FsStorageIo {
     }
 
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.read_bounded(name, u64::MAX)?
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
         let file = direct_io::open(&self.path(name)?, false)?;
-        let layout = cached_file_layout(&file, name, &self.immutable_leases)?;
-        let length = layout.length;
+        let snapshot = read_snapshot(&file, name, &self.immutable_leases, None)?;
+        let length = snapshot.layout.length;
+        if length > maximum {
+            return Ok(None);
+        }
         if length > MAX_CONTAINER_BYTES {
             return Err(container_too_large(length));
         }
         let length = usize::try_from(length).map_err(|_| container_too_large(length))?;
-        if read_intent::independent() {
-            let span = metadata_read_telemetry::ReadSpan::start(
-                self.metadata_reads.as_deref(),
+        snapshot
+            .read(
+                &file,
                 name,
-                1,
-                Some(length),
-            );
-            let result = direct_io::read_with_layout(&file, layout, 0, length);
-            span.finish(&result);
-            return result;
-        }
-        read_cached_file_range(
-            &file,
-            name,
-            &self.immutable_leases,
-            self.metadata_reads.as_deref(),
-            0,
-            length,
-            1,
-        )
+                self.metadata_reads.as_deref(),
+                0,
+                length,
+                RangeRead::File,
+            )
+            .map(Some)
     }
 
     fn object_len(&self, name: &str) -> io::Result<u64> {
@@ -5374,7 +5153,7 @@ impl StorageIo for FsStorageIo {
     }
 
     fn read_exact_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        self.read_range(name, offset, length, 0)
+        self.read_range(name, offset, length, RangeRead::Exact)
     }
 
     fn list_names(&self) -> io::Result<Vec<String>> {
@@ -5424,9 +5203,6 @@ impl StorageIo for FsStorageIo {
     }
 
     fn create_new_unpublished_image(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > crate::immutable_write::WRITE_BATCH_BYTES {
-            return crate::immutable_write::write_new_unpublished_image_default(self, name, bytes);
-        }
         self.mutate_direct_file(name, true, |file, _| {
             direct_io::write_new_image(file, bytes)
         })
@@ -5531,7 +5307,7 @@ fn parse_published_name(name: &str) -> Result<Option<ContainerId>, StoreError> {
         return Err(StoreError::InvalidPublishedName(name.to_owned()));
     }
     let mut bytes = [0_u8; 16];
-    for (output, pair) in bytes.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+    for (output, pair) in bytes.iter_mut().zip(encoded.as_bytes().as_chunks::<2>().0) {
         let (Some(high), Some(low)) = (decode_hex_nibble(pair[0]), decode_hex_nibble(pair[1]))
         else {
             return Err(StoreError::InvalidPublishedName(name.to_owned()));
@@ -5595,7 +5371,7 @@ impl fmt::Display for StoreError {
             Self::Io(error) => write!(formatter, "container I/O failed: {error}"),
             Self::Format(error) => write!(formatter, "container verification failed: {error}"),
             Self::PublishVerificationMismatch => formatter.write_str(
-                "sampled storage bytes or publication identity differ from the intended sealed container",
+                "storage bytes or publication identity differ from the intended sealed container",
             ),
             Self::InvalidPublishedName(name) => {
                 write!(formatter, "invalid published container name {name:?}")
@@ -5693,71 +5469,18 @@ fn container_too_large(length: u64) -> io::Error {
     )
 }
 
-fn add_container_to_audit_summary(
+fn add_to_audit_summary(
     summary: &mut ContainerAuditSummary,
-    container: &SealedContainer,
+    header: &fastdup_format::ContainerHeader,
+    chunks: usize,
 ) -> Result<(), StoreError> {
-    let header = container.header();
     summary.containers = summary
         .containers
         .checked_add(1)
         .ok_or_else(audit_counter_overflow)?;
     summary.chunks = summary
         .chunks
-        .checked_add(u64::try_from(container.chunk_count()).map_err(|_| audit_counter_overflow())?)
-        .ok_or_else(audit_counter_overflow)?;
-    summary.raw_records = summary
-        .raw_records
-        .checked_add(
-            u64::try_from(container.raw_record_count()).map_err(|_| audit_counter_overflow())?,
-        )
-        .ok_or_else(audit_counter_overflow)?;
-    summary.zstd_records = summary
-        .zstd_records
-        .checked_add(
-            u64::try_from(container.zstd_record_count()).map_err(|_| audit_counter_overflow())?,
-        )
-        .ok_or_else(audit_counter_overflow)?;
-    summary.file_bytes = summary
-        .file_bytes
-        .checked_add(header.layout().file_length)
-        .ok_or_else(audit_counter_overflow)?;
-    summary.generation_high_water = Some(
-        summary
-            .generation_high_water
-            .map_or(header.container_generation(), |generation| {
-                generation.max(header.container_generation())
-            }),
-    );
-    Ok(())
-}
-
-fn add_publication_to_audit_summary(
-    summary: &mut ContainerAuditSummary,
-    publication: &VerifiedContainerPublication,
-) -> Result<(), StoreError> {
-    let header = publication.header();
-    summary.containers = summary
-        .containers
-        .checked_add(1)
-        .ok_or_else(audit_counter_overflow)?;
-    summary.chunks = summary
-        .chunks
-        .checked_add(
-            u64::try_from(publication.locations().len()).map_err(|_| audit_counter_overflow())?,
-        )
-        .ok_or_else(audit_counter_overflow)?;
-    summary.raw_records = summary
-        .raw_records
-        .checked_add(
-            u64::try_from(publication.raw_record_count()).map_err(|_| audit_counter_overflow())?,
-        )
-        .ok_or_else(audit_counter_overflow)?;
-    summary.zstd_records = summary
-        .zstd_records
-        .checked_add(
-            u64::try_from(publication.zstd_record_count()).map_err(|_| audit_counter_overflow())?,
-        )
+        .checked_add(u64::try_from(chunks).map_err(|_| audit_counter_overflow())?)
         .ok_or_else(audit_counter_overflow)?;
     summary.file_bytes = summary
         .file_bytes
@@ -5809,13 +5532,6 @@ fn exact_entry_location_order(
         })
 }
 
-/// One paired dependent target Record and the Base it authenticates.
-struct DependentTarget {
-    descriptor: SealedContainerDescriptor,
-    encoded: Vec<u8>,
-    dependency: fastdup_format::DependentDependency,
-}
-
 fn verified_record_read(
     candidate: ExactIndexEntry,
     payloads: &[VerifiedChunkPayload],
@@ -5852,3 +5568,7 @@ fn map_exact_location_error(error: FormatError) -> StoreError {
         StoreError::Format(error)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;

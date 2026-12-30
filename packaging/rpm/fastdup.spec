@@ -2,7 +2,7 @@
 
 Name:           fastdup
 Version:        0.8.1
-Release:        50%{?dist}
+Release:        64%{?dist}
 Summary:        Deduplicating POSIX storage appliance with an embedded WebUI
 License:        Apache-2.0 AND GPL-3.0-or-later
 URL:            https://github.com/ThatIsCraZy/fastdup
@@ -124,6 +124,55 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/samba/fastdup-shares.conf
 
 %changelog
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-64
+- Retain audited index partitions in idle memory and batch cold verification reads
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-63
+- Rotate idle Container descriptors and reuse one stat snapshot per read
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-62
+- Make room for the native transport working set before its buffers fill
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-61
+- Retain Similarity pages in unused Exact capacity across streaming reads
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-60
+- Give fully consumed stream Chunks lower priority until demand repeats
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-59
+- Avoid a second physical page cache for large batches of verified Chunks
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-58
+- Skip synchronous read-ahead for large batches and avoid repeated cache probes
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-57
+- Stop growing cache leases before reaching the memory reserve
+- Recheck allocator retention under pressure and back off after ineffective trims
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-56
+- Use an idle overflow lane before evicting staged bytes from a delayed writer
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-55
+- Bound concurrent Manifest reservations by requesting a checkpoint under pressure
+- Receive FUSE requests directly into spare capacity and expose only the completed read
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-54
+- Refresh capacity after high-pressure commits before stale reservations fill a tier
+- Recycle bounded bursts of FUSE request buffers after the last owner releases them
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-53
+- Reuse prepared Zstandard tables for hot verified Bases within the cache budget
+- Stream Container commitments and check payloads against the same inspected image
+- Reuse independent Base readers during scrub and track cache residency incrementally
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-52
+- Include pre-checkpoint write-through publications and Exact reuse in runtime counters
+
+* Wed Dec 30 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-51
+- Write sealed Containers in one pass and batch immutable metadata I/O
+- Share verified Bases, combine index reads and limit speculative cache use
+- Build with Rust 1.101.0 and updated dependencies
+
 * Fri Oct 23 2026 fastdup maintainers <noreply@fastdup.local> - 0.8.1-50
 - Resolve online GC Bases through pinned Exact hints with verified scan fallback
 - Reuse verified Bases within each victim decode to avoid repeated pool scans

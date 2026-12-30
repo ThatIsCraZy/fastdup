@@ -159,7 +159,6 @@ impl<I: StorageIo> GenerationRepository<I> {
         }
         let summary = GenerationScrubSummary {
             generations: records.len(),
-            first_generation: records.first().copied().map(CommitRecord::generation),
             latest_generation: records.last().copied().map(CommitRecord::generation),
             latest_namespace_inodes,
             latest_manifest_files,

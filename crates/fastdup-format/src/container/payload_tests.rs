@@ -11,14 +11,7 @@ fn consuming_read_view_preserves_nonzero_backing_offset_and_checked_bounds() {
     let view = payload.clone().into_read_view(1..4).unwrap();
     assert_eq!(view.as_ref(), b"456");
     assert_eq!(view.as_ref().as_ptr(), pointer);
-    assert!(
-        payload
-            .clone()
-            .into_read_view(4..4)
-            .unwrap()
-            .as_ref()
-            .is_empty()
-    );
+    assert_eq!(payload.clone().into_read_view(4..4).unwrap().as_ref(), []);
     assert!(
         payload
             .clone()

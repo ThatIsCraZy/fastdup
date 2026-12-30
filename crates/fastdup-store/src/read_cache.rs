@@ -13,6 +13,37 @@ pub(crate) use crate::memory_budget::{MemoryPressureSnapshot, SYSTEM_REFRESH_INT
 mod compression;
 use compression::{CachedPayload, Compression};
 
+/// Only the directory owns residency. A reader can retain its Arc long after
+/// eviction, so dropping the last Arc would be too late to return the charge.
+#[derive(Debug, Default)]
+pub(super) struct CompressedResidency(std::sync::Mutex<(usize, usize)>);
+
+impl CompressedResidency {
+    pub(super) fn account(&self, value: &dyn std::any::Any, add: bool) {
+        let Some(CachedPayload::Compressed(payload)) = value.downcast_ref::<CachedPayload>() else {
+            return;
+        };
+        let mut totals = self
+            .0
+            .lock()
+            .expect("ASSERT: compressed residency poisoned");
+        if add {
+            totals.0 += payload.resident_bytes();
+            totals.1 += payload.logical_length();
+        } else {
+            totals.0 -= payload.resident_bytes();
+            totals.1 -= payload.logical_length();
+        }
+    }
+
+    pub(super) fn bytes(&self) -> (usize, usize) {
+        *self
+            .0
+            .lock()
+            .expect("ASSERT: compressed residency poisoned")
+    }
+}
+
 /// Deterministic geometry and reserve for isolated tests and embedded runtimes.
 /// Production residency is governed by the process-wide unified cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +68,7 @@ impl VerifiedReadCacheConfig {
         if hard_limit_bytes == 0 {
             return Err(VerifiedReadCacheError::ZeroHardLimit);
         }
-        if !shard_count.get().is_power_of_two() {
+        if !shard_count.is_power_of_two() {
             return Err(VerifiedReadCacheError::ShardCountNotPowerOfTwo);
         }
         Ok(Self {
@@ -70,21 +101,6 @@ impl VerifiedReadCacheConfig {
             shard_count: NonZeroUsize::new(shards)
                 .expect("ASSERT: conservative shard count is nonzero"),
         }
-    }
-
-    #[must_use]
-    pub const fn hard_limit_bytes(self) -> usize {
-        self.hard_limit_bytes
-    }
-
-    #[must_use]
-    pub const fn reserve_bytes(self) -> u64 {
-        self.reserve_bytes
-    }
-
-    #[must_use]
-    pub const fn shard_count(self) -> NonZeroUsize {
-        self.shard_count
     }
 }
 
@@ -139,6 +155,7 @@ impl std::error::Error for VerifiedReadCacheError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedReadCacheStatus {
     location_proofs: crate::ReadCacheStats,
+    prefix_tables: crate::ReadCacheStats,
     compressed_resident_bytes: usize,
     compressed_logical_bytes: usize,
     compression_attempts: u64,
@@ -151,6 +168,7 @@ pub struct VerifiedReadCacheStatus {
     demotions: u64,
     compression_failures: u64,
     compression_bypasses: u64,
+    writer_warming_skipped_bytes: u64,
     codec_working_bytes: usize,
     codec_peak_working_bytes: usize,
     codec_max_working_bytes: usize,
@@ -187,6 +205,7 @@ macro_rules! status_getter {
 
 impl VerifiedReadCacheStatus {
     status_getter!(location_proofs, location_proofs, crate::ReadCacheStats);
+    status_getter!(prefix_tables, prefix_tables, crate::ReadCacheStats);
     status_getter!(compressed_resident_bytes, compressed_resident_bytes, usize);
     status_getter!(compressed_logical_bytes, compressed_logical_bytes, usize);
     status_getter!(compression_attempts, compression_attempts, u64);
@@ -199,6 +218,11 @@ impl VerifiedReadCacheStatus {
     status_getter!(demotions, demotions, u64);
     status_getter!(compression_failures, compression_failures, u64);
     status_getter!(compression_bypasses, compression_bypasses, u64);
+    status_getter!(
+        writer_warming_skipped_bytes,
+        writer_warming_skipped_bytes,
+        u64
+    );
     status_getter!(codec_working_bytes, codec_working_bytes, usize);
     status_getter!(codec_peak_working_bytes, codec_peak_working_bytes, usize);
     status_getter!(codec_max_working_bytes, codec_max_working_bytes, usize);
@@ -323,6 +347,7 @@ pub struct VerifiedReadCache {
     config: VerifiedReadCacheConfig,
     target_bytes: AtomicUsize,
     pressure_rejections: AtomicU64,
+    writer_warming_skipped_bytes: AtomicU64,
     oversized_rejections: AtomicU64,
     effective_limit_bytes: AtomicU64,
     available_bytes: AtomicU64,
@@ -331,6 +356,7 @@ pub struct VerifiedReadCache {
     started: Instant,
     last_refresh_millis: AtomicU64,
     compression: Compression,
+    pub(crate) prefix_tables: crate::reduction_prefix::PrefixTables,
 }
 
 impl fmt::Debug for VerifiedReadCache {
@@ -385,10 +411,12 @@ impl VerifiedReadCache {
         };
         let cache = Self {
             location_proofs,
+            prefix_tables: crate::reduction_prefix::PrefixTables::new(&unified),
             unified,
             config,
             target_bytes: AtomicUsize::new(0),
             pressure_rejections: AtomicU64::new(0),
+            writer_warming_skipped_bytes: AtomicU64::new(0),
             oversized_rejections: AtomicU64::new(0),
             effective_limit_bytes: AtomicU64::new(0),
             available_bytes: AtomicU64::new(0),
@@ -453,16 +481,10 @@ impl VerifiedReadCache {
         let entries = usize::try_from(stats.entries).unwrap_or(usize::MAX);
         let verified_share_limit =
             usize::try_from(cache.verified_data_limit()).unwrap_or(usize::MAX);
-        let mut compressed = 0_usize;
-        let mut logical = 0_usize;
-        cache.visit::<CachedPayload>(|payload| {
-            if let CachedPayload::Compressed(value) = payload {
-                compressed += value.resident_bytes();
-                logical += value.logical_length();
-            }
-        });
+        let (compressed, logical) = cache.compressed_residency();
         VerifiedReadCacheStatus {
             location_proofs: self.location_proofs.stats(),
+            prefix_tables: self.prefix_tables.stats(),
             compressed_resident_bytes: compressed,
             compressed_logical_bytes: logical,
             compression_attempts: self.compression.attempts.load(Ordering::Relaxed),
@@ -475,6 +497,7 @@ impl VerifiedReadCache {
             demotions: self.compression.demotions.load(Ordering::Relaxed),
             compression_failures: self.compression.failures.load(Ordering::Relaxed),
             compression_bypasses: self.compression.bypasses.load(Ordering::Relaxed),
+            writer_warming_skipped_bytes: self.writer_warming_skipped_bytes.load(Ordering::Relaxed),
             codec_peak_working_bytes: self.compression.peak_working.load(Ordering::Relaxed),
             codec_working_bytes: self.compression.working(),
             codec_max_working_bytes: self.compression.maximum_working(),
@@ -509,8 +532,6 @@ impl VerifiedReadCache {
             .is_some_and(|entry| *entry == candidate)
     }
 
-    // Call only after this exact candidate's complete stored Record, logical
-    // bytes and any Base have been verified, never on an unverified Exact hit.
     /// Offers bounded logical writer bytes after successful publication.
     /// Uses the common cache budget and never creates physical Location proof.
     /// Invalid bytes, memory pressure and Scan/Independent intent decline reuse.
@@ -536,7 +557,9 @@ impl VerifiedReadCache {
         }
         // Eligibility before the copy, re-hash, and compression attempt:
         // speculative warming that cannot fit DATA's share costs nothing.
-        if !self.unified.writer_warming_may_fit(length as u64) {
+        if !self.unified.data_warming_may_fit(length as u64) {
+            self.writer_warming_skipped_bytes
+                .fetch_add(length as u64, Ordering::Relaxed);
             return;
         }
         let mut bytes = Vec::new();
@@ -551,6 +574,8 @@ impl VerifiedReadCache {
         }
     }
 
+    // Call only after this exact candidate's complete stored Record, logical
+    // bytes and any Base have been verified, never on an unverified Exact hit.
     pub(crate) fn admit_verified_location(&self, entry: fastdup_format::ExactIndexEntry) {
         // Location evidence follows the caller's restored intent: a
         // verification pass still inside its Scan/Independent scope retains no
@@ -640,8 +665,8 @@ impl VerifiedReadCache {
     /// Atomically accounts one decoder backing while admitting any number of
     /// verified Chunk views from that Encoding Record.
     #[allow(clippy::too_many_lines)]
-    fn admit_group(&self, payloads: Vec<CachedPayload>, writer_warming: bool) {
-        if crate::read_intent::bypass_admission() {
+    fn admit_group(&self, payloads: Vec<CachedPayload>, warming: bool) {
+        if crate::read_intent::independent() {
             return;
         }
         let Some(first) = payloads.first() else {
@@ -685,8 +710,8 @@ impl VerifiedReadCache {
                 )
             })
             .collect();
-        let admitted = if writer_warming {
-            cache.insert_groups_writer_warming(vec![(values, allocation_bytes as u64)])
+        let admitted = if warming {
+            cache.insert_groups_warming(vec![(values, allocation_bytes as u64)])
         } else {
             cache.insert_groups(vec![(values, allocation_bytes as u64)])
         };
@@ -761,24 +786,17 @@ pub(crate) fn forget_retired_location_proofs(entries: &[fastdup_format::ExactInd
 
 fn location_proof_key(entry: fastdup_format::ExactIndexEntry) -> crate::ReadCacheKey {
     let location = entry.location();
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"fastdup/verified-location/v1");
-    hash.update(&entry.chunk_id().bytes());
-    hash.update(&entry.logical_length().to_le_bytes());
-    hash.update(&location.container_id().bytes());
-    hash.update(&location.container_generation().to_le_bytes());
-    hash.update(&location.record_offset().to_le_bytes());
-    hash.update(&location.record_length().to_le_bytes());
-    hash.update(&location.chunk_ordinal().to_le_bytes());
-    hash.update(&location.decoded_offset().to_le_bytes());
-    hash.update(&location.record_crc32c().to_le_bytes());
-    hash.update(&location.record_decoded_length().to_le_bytes());
-    hash.update(&location.record_payload_length().to_le_bytes());
-    hash.update(&location.codec_id().to_le_bytes());
-    hash.update(&location.dependency_id());
+    // This directory is already partitioned by namespace. Address an immutable
+    // slot directly and keep the full entry comparison in has_verified_location:
+    // neither a reused slot nor an inconsistent descriptor can supply evidence.
+    let mut identity = [0; 32];
+    identity[..16].copy_from_slice(&location.container_id().bytes());
+    identity[16..24].copy_from_slice(&location.record_offset().to_le_bytes());
+    identity[24..28].copy_from_slice(&location.chunk_ordinal().to_le_bytes());
+    identity[28..].copy_from_slice(&location.record_crc32c().to_le_bytes());
     crate::ReadCacheKey {
-        identity: *hash.finalize().as_bytes(),
-        ordinal: 0,
+        identity,
+        ordinal: location.container_generation(),
     }
 }
 
@@ -922,6 +940,38 @@ mod tests {
             ),
             None,
             "Independent verification must bypass writer admission"
+        );
+    }
+
+    #[test]
+    fn writer_warming_skips_compression_outside_its_share_and_recovers() {
+        let snapshot = MemoryPressureSnapshot::new(16 << 20, 12 << 20, 0);
+        let cache = VerifiedReadCache::new_with_snapshot(
+            VerifiedReadCacheConfig::new(4 << 20, 0, NonZeroUsize::new(2).unwrap()).unwrap(),
+            snapshot,
+        )
+        .unwrap();
+        let bytes = vec![3; 256 * 1024];
+        let id = ChunkId::of(&bytes);
+        cache.update_memory_pressure(MemoryPressureSnapshot::new(16 << 20, 512 << 10, 0));
+        let limited = cache.status();
+        assert!(limited.target_bytes() >= bytes.len());
+        assert!(limited.verified_share_limit_bytes() < bytes.len());
+        cache.admit_writer_chunk(id, &[&bytes]);
+        let skipped = cache.status();
+        assert_eq!(skipped.writer_warming_skipped_bytes(), bytes.len() as u64);
+        assert_eq!(skipped.compression_attempts(), 0);
+        assert_eq!(skipped.entry_count(), 0);
+        cache.update_memory_pressure(snapshot);
+        cache.admit_writer_chunk(id, &[&bytes]);
+        assert_eq!(cache.status().compression_attempts(), 1);
+        assert_eq!(
+            cache.get(id, bytes.len() as u64),
+            Some(verified_payload(&bytes))
+        );
+        assert_eq!(
+            cache.status().writer_warming_skipped_bytes(),
+            bytes.len() as u64
         );
     }
 

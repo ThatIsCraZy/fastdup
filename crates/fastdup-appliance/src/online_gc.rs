@@ -709,11 +709,6 @@ impl OnlineGcScheduler {
         }
     }
 
-    #[must_use]
-    pub fn new(now: Instant, frontend_operations: u64) -> Self {
-        Self::with_policy(now, frontend_operations, OnlineGcPolicy::default())
-    }
-
     /// # Panics
     ///
     /// Never; the placeholder pool usage is a checked constant.

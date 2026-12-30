@@ -43,7 +43,6 @@ const CONTAINER_PAYLOAD_FLUSH_BYTES: usize = CONTAINER_PAYLOAD_TARGET_BYTES - CD
 const MAX_CHUNK_FRAGMENTS_V1: usize = 1_024;
 const WRITE_THROUGH_BUFFER_BUDGET_BYTES_V1: usize = 400 * 1_024 * 1_024;
 const WRITE_THROUGH_QUEUE_BUDGET_BYTES_V1: usize = 32 * 1_024 * 1_024;
-const MULTI_STREAM_QUEUE_BUDGET_BYTES_V1: usize = 16 * 1_024 * 1_024;
 const DETACHED_CONTAINER_BUDGET_BYTES_V1: usize = 2 * CONTAINER_PAYLOAD_TARGET_BYTES;
 // Ingest Lane payload plus commit-cut Drain Residues share this gate. Staging
 // admission blocks while the combined region would exceed it; only checkpoint
@@ -234,6 +233,27 @@ impl ChunkFragments {
             "ASSERT: Compression Region materialization preserves the Chunk length"
         );
         record_copy(CopyClass::CompressionRegionMaterialization, self.length);
+    }
+
+    fn warm_independent_base(
+        &self,
+        cache: &fastdup_store::VerifiedReadCache,
+        entry: ExactIndexEntry,
+    ) {
+        if entry.location().dependency_id() != [0; 32] {
+            return;
+        }
+        if let Some(bytes) = self.contiguous_bytes() {
+            cache.admit_writer_chunk(entry.chunk_id(), &[bytes]);
+        } else {
+            let segments: Vec<_> = self
+                .parts
+                .as_slice()
+                .iter()
+                .map(MutationPayload::as_bytes)
+                .collect();
+            cache.admit_writer_chunk(entry.chunk_id(), &segments);
+        }
     }
 
     fn contiguous_bytes(&self) -> Option<&[u8]> {
@@ -1191,7 +1211,15 @@ impl WriteThroughRegistry {
         // currently serves another inode.
         match self.overflow.try_lock() {
             Ok(stream) => {
-                if stream.inode == Some(inode) {
+                // A late first batch can arrive after another active Lane's
+                // eviction grace. Use the still unclaimed Overflow Lane
+                // before discarding that stream's staged bytes. Another
+                // owner may already be between Lane lookup and staging.
+                if stream.inode == Some(inode)
+                    || (stream.inode.is_none()
+                        && self.lanes.len() == MAX_ACTIVE_INGEST_LANES_V1
+                        && Arc::strong_count(&self.overflow) == 1)
+                {
                     return (Arc::clone(&self.overflow), None);
                 }
             }
@@ -1244,6 +1272,23 @@ impl WriteThroughRegistry {
     }
 }
 
+/// Cumulative reduction work completed before checkpoint planning. A later
+/// checkpoint only adopts these extents as recipes. It counts their logical
+/// length, but does not publish or deduplicate the same bytes again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WriteThroughBytes {
+    pub exact_hit: u64,
+    pub new_chunk: u64,
+    pub physical_container: u64,
+}
+
+#[derive(Default)]
+struct ReductionCounters {
+    exact_hit: AtomicU64,
+    new_chunk: AtomicU64,
+    physical_container: AtomicU64,
+}
+
 pub(super) struct WriteThroughIngest<C> {
     containers: ContainerRepository<C>,
     container_generations: ContainerGenerationAllocator<C>,
@@ -1258,6 +1303,7 @@ pub(super) struct WriteThroughIngest<C> {
     encode_cpu: CpuPhaseTelemetry,
     planning_cpu: CpuPhaseTelemetry,
     materialization_wall_ns: AtomicU64,
+    reduction_bytes: ReductionCounters,
     registry: Mutex<WriteThroughRegistry>,
     queue: Arc<IngestQueue>,
     publication_queue: Arc<PublicationQueue>,
@@ -1929,7 +1975,7 @@ impl IngestQueue {
         while state
             .buffered_bytes
             .checked_add(fragment.bytes.len())
-            .is_none_or(|total| total > MULTI_STREAM_QUEUE_BUDGET_BYTES_V1)
+            .is_none_or(|total| total > WRITE_THROUGH_QUEUE_BUDGET_BYTES_V1)
         {
             // Both signals mean the same thing for a writer that still holds
             // mutation admission: the capacity it is waiting for is reclaimed
@@ -2396,7 +2442,7 @@ impl CpuPhaseTelemetry {
         atomic_saturating_add(&self.phases, 1);
         let active = self
             .active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                 active.checked_add(1)
             })
             .expect("ASSERT: active CPU-phase telemetry cannot overflow")
@@ -2463,7 +2509,7 @@ impl Drop for CpuPhaseGuard<'_> {
 }
 
 fn atomic_saturating_add(counter: &AtomicU64, value: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_add(value))
     });
 }
@@ -2479,7 +2525,7 @@ struct ActiveWriteThrough<'a> {
 impl<'a> ActiveWriteThrough<'a> {
     fn enter(active_writers: &'a AtomicUsize) -> Self {
         active_writers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 active.checked_add(1)
             })
             .expect("ASSERT: active write-through job count cannot overflow");
@@ -2801,6 +2847,17 @@ where
             self.pending_regions
                 .release_lane_bytes(lane.tail.len() + lane.pending.bytes);
             *lane = WriteThroughStream::default();
+        }
+    }
+
+    pub(super) fn reduction_bytes(&self) -> WriteThroughBytes {
+        WriteThroughBytes {
+            exact_hit: self.reduction_bytes.exact_hit.load(Ordering::Relaxed),
+            new_chunk: self.reduction_bytes.new_chunk.load(Ordering::Relaxed),
+            physical_container: self
+                .reduction_bytes
+                .physical_container
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -3415,6 +3472,7 @@ where
                 chunk_ids.len(),
                 "ASSERT: every stable Chunk has one classification"
             );
+            let mut reused = 0;
             for (chunk, chunk_id) in batch.into_iter().zip(chunk_ids) {
                 let chunk_through_sequence = chunk.bytes.through_sequence();
                 assert!(
@@ -3442,17 +3500,11 @@ where
                     logical_length,
                     false,
                 ) {
+                    reused += logical_length;
                     if warm_read_cache {
-                        let segments: Vec<&[u8]> = chunk
+                        chunk
                             .bytes
-                            .parts
-                            .as_slice()
-                            .iter()
-                            .map(MutationPayload::as_bytes)
-                            .collect();
-                        self.index
-                            .read_cache()
-                            .admit_writer_chunk(chunk_id, &segments);
+                            .warm_independent_base(self.index.read_cache(), entry);
                     }
                     externalized.push(self.externalized_proven_location(
                         inode,
@@ -3470,6 +3522,11 @@ where
                         .placement
                         .expect("ASSERT: active Write-Through stream has a placement"),
                 })?;
+            }
+            if reused != 0 {
+                self.reduction_bytes
+                    .exact_hit
+                    .fetch_add(reused, Ordering::Relaxed);
             }
         }
         assert_pending_write_through_state(state);
@@ -3504,10 +3561,12 @@ where
         new_chunks
             .try_reserve(chunks.len())
             .map_err(|_| DurableNamespaceError::OutOfMemory)?;
+        let mut logical_bytes = 0;
         for chunk in chunks {
             let chunk_id = chunk.chunk_id;
             let logical_length = u32::try_from(chunk.bytes.len())
                 .map_err(|_| DurableNamespaceError::FrozenViewMismatch)?;
+            logical_bytes += u64::from(logical_length);
             candidates.push((chunk_id, logical_length, chunk));
         }
         candidates.sort_unstable_by_key(|(chunk_id, _, _)| *chunk_id);
@@ -3532,12 +3591,16 @@ where
         }
         let mut claims =
             PublicationClaims::new(&self.online_dependency_proofs, unique_candidates.len())?;
+        let mut new_bytes = 0;
         for (chunk_id, logical_length, chunk) in unique_candidates {
             match claims.claim(chunk_id, logical_length) {
                 PublicationClaim::Existing(entry) => {
                     locations.push(entry);
                 }
-                PublicationClaim::Acquired => new_chunks.push(chunk),
+                PublicationClaim::Acquired => {
+                    new_bytes += u64::from(logical_length);
+                    new_chunks.push(chunk);
+                }
             }
         }
         // Claims are acquired in key order; physical output follows file order.
@@ -3552,6 +3615,18 @@ where
         } else {
             self.publish_new_chunks(&new_chunks, advanced)?
         };
+        // Each acquired key contributes exactly once. Duplicates in this
+        // batch and keys published by a competing lane are Exact hits.
+        if new_bytes != 0 {
+            self.reduction_bytes
+                .new_chunk
+                .fetch_add(new_bytes, Ordering::Relaxed);
+        }
+        if logical_bytes > new_bytes {
+            self.reduction_bytes
+                .exact_hit
+                .fetch_add(logical_bytes - new_bytes, Ordering::Relaxed);
+        }
         locations.extend(entries.iter().copied());
         locations.sort_unstable_by_key(ExactIndexEntry::chunk_id);
         assert!(
@@ -3713,9 +3788,12 @@ where
             )?;
         drop(cpu_phase);
         drop(worker_lease);
-        let (verified, _) = self
+        let (verified, publication) = self
             .containers
             .publish_prepared_adaptive_profiled_with_placement(prepared, new_chunks[0].placement)?;
+        self.reduction_bytes
+            .physical_container
+            .fetch_add(publication.file_bytes(), Ordering::Relaxed);
         let entries = verified
             .locations()
             .iter()
@@ -3761,16 +3839,9 @@ where
             // Demand reads retain their normal verified cache admission.
             // Writer content never creates physical Location evidence.
             if warm_read_cache {
-                let segments: Vec<&[u8]> = pending
+                pending
                     .bytes
-                    .parts
-                    .as_slice()
-                    .iter()
-                    .map(MutationPayload::as_bytes)
-                    .collect();
-                self.index
-                    .read_cache()
-                    .admit_writer_chunk(chunk_id, &segments);
+                    .warm_independent_base(self.index.read_cache(), entry);
             }
             entries.push(entry);
         }
@@ -3939,6 +4010,7 @@ where
         encode_cpu: CpuPhaseTelemetry::default(),
         planning_cpu: CpuPhaseTelemetry::default(),
         materialization_wall_ns: AtomicU64::new(0),
+        reduction_bytes: ReductionCounters::default(),
         registry: Mutex::new(WriteThroughRegistry::default()),
         queue: Arc::new(IngestQueue::new()),
         publication_queue: Arc::new(PublicationQueue::new()),

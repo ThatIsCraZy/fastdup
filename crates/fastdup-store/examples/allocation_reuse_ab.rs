@@ -20,7 +20,6 @@ fn main() {
     for length in [128 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
         receive_buffer(length);
     }
-    publication_samples();
     for length in [128 * 1024, 256 * 1024] {
         verified_payload(length);
     }
@@ -40,11 +39,10 @@ fn perf_kernel(kernel: &str, mode: &str) {
     };
     match kernel {
         "receive" => perf_receive(reuse),
-        "sample" => perf_sample(reuse),
         "payload" => perf_payload(reuse),
         "reply" => perf_reply(reuse),
         "image" => perf_image(reuse),
-        _ => panic!("KERNEL must be receive, sample, payload, reply, or image"),
+        _ => panic!("KERNEL must be receive, payload, reply, or image"),
     }
 }
 
@@ -60,25 +58,6 @@ fn perf_receive(reuse: bool) {
             let mut bytes = vec![0_u8; LENGTH];
             simulate_kernel_overwrite(&mut bytes);
             black_box(bytes);
-        }
-    }
-}
-
-fn perf_sample(reuse: bool) {
-    const LENGTH: usize = 4096;
-    const ITERATIONS: usize = 4_000_000;
-    let source = fixture(LENGTH);
-    let mut pooled = vec![0_u8; LENGTH];
-    for _ in 0..ITERATIONS {
-        for _ in 0..3 {
-            if reuse {
-                pooled.copy_from_slice(black_box(&source));
-                black_box(pooled[LENGTH / 2]);
-            } else {
-                let mut bytes = vec![0_u8; LENGTH];
-                bytes.copy_from_slice(black_box(&source));
-                black_box(bytes);
-            }
         }
     }
 }
@@ -144,37 +123,6 @@ fn receive_buffer(length: usize) {
         iterations,
     );
     report("fuse-receive", length, iterations, fresh, reused);
-}
-
-fn publication_samples() {
-    const LENGTH: usize = 4096;
-    const READS: usize = 3;
-    let source = fixture(LENGTH);
-    let iterations = 2_000_000;
-    let mut pooled = vec![0_u8; LENGTH];
-    let (fresh, reused) = alternating(
-        || {
-            for _ in 0..READS {
-                let mut bytes = vec![0_u8; LENGTH];
-                bytes.copy_from_slice(black_box(&source));
-                black_box(bytes);
-            }
-        },
-        || {
-            for _ in 0..READS {
-                pooled.copy_from_slice(black_box(&source));
-                black_box(pooled[LENGTH / 2]);
-            }
-        },
-        iterations,
-    );
-    report(
-        "publication-three-samples",
-        LENGTH * READS,
-        iterations,
-        fresh,
-        reused,
-    );
 }
 
 fn verified_payload(length: usize) {

@@ -231,7 +231,7 @@ fn a_saturated_staging_gate_never_blocks_the_frozen_commit_cut() {
     let appliance = open_appliance();
     let gate_bytes = appliance.write_through.saturate_pending_gate_for_tests();
     let (inode, handle) = create(&appliance, b"staging");
-    write(&appliance, inode, handle, 0, &[91; MIB]);
+    write(&appliance, inode, handle, 0, &vec![91; MIB]);
 
     let worker = Arc::clone(&appliance);
     let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -269,7 +269,7 @@ fn a_saturated_staging_gate_never_blocks_the_frozen_commit_cut() {
         appliance.forced_staging_batches() >= 1,
         "the blocked batch must be accounted as a hatched admission"
     );
-    assert_file(appliance.namespace(), inode, &[91; MIB]);
+    assert_file(appliance.namespace(), inode, &vec![91; MIB]);
     appliance
         .write_through
         .release_pending_gate_for_tests(gate_bytes);
@@ -412,4 +412,130 @@ fn the_pending_region_gate_charges_only_what_the_lanes_hold() {
     );
     assert_file(appliance.namespace(), inode, &payload);
     drop(appliance);
+}
+
+fn writer_cache_work(appliance: &Appliance) -> (u64, u64) {
+    let stats = appliance.verified_read_cache_status();
+    (
+        stats.compression_attempts(),
+        stats.writer_warming_skipped_bytes(),
+    )
+}
+
+fn appliance_with_private_read_cache() -> Appliance {
+    // The host or another test can legitimately close the system cache.
+    // Test the share policy with a private lease that allows both paths.
+    let snapshot =
+        fastdup_store::MemoryPressureSnapshot::new(512 * MIB as u64, 256 * MIB as u64, 0);
+    let read_cache = VerifiedReadCache::new_with_snapshot(
+        fastdup_store::VerifiedReadCacheConfig::conservative(snapshot),
+        snapshot,
+    )
+    .unwrap();
+    let containers = ContainerRepository::new(MemoryStorageIo::new());
+    let readers = IndexedManifestReaders::recover(
+        &containers,
+        &ExactIndexRunRepository::new(MemoryStorageIo::new()),
+        Some(&SimilarityIndexRepository::new(MemoryStorageIo::new())),
+        Arc::new(read_cache),
+    )
+    .unwrap();
+    Appliance::open_using(
+        NamespaceConfig::default(),
+        GenerationRepository::new(MemoryStorageIo::new(), checkpoint_policy_set()),
+        containers,
+        32,
+        Arc::new(readers),
+        RecoveryMode::Full,
+    )
+    .unwrap()
+}
+
+#[test]
+fn writer_cache_warming_follows_live_share_policy_without_disabling_demand_reads() {
+    let appliance = appliance_with_private_read_cache();
+    let namespace = appliance.namespace();
+    namespace.replace_share_reduction(false, vec![]).unwrap();
+    // Cross a full Container, then leave a checkpoint residue. Repeating the
+    // payload also covers Exact-hit admission in the two writer paths.
+    let mut payload = vec![0; 36 * MIB];
+    blake3::Hasher::new().finalize_xof().fill(&mut payload);
+    let (before, skipped_before) = writer_cache_work(&appliance);
+    let mut last = None;
+    for name in [b"cold-base".as_slice(), b"cold-exact".as_slice()] {
+        let (inode, handle) = create(&appliance, name);
+        write(&appliance, inode, handle, 0, &payload);
+        appliance.checkpoint().unwrap();
+        last = Some((inode, handle));
+    }
+    assert_eq!(
+        writer_cache_work(&appliance),
+        (before, skipped_before),
+        "Similarity-off ingest must not copy, rehash or compress writer payload for the read cache"
+    );
+    let (inode, handle) = last.unwrap();
+    let read = |length| {
+        let Reply::Data(bytes) = namespace
+            .dispatch(
+                CALLER,
+                Operation::Read {
+                    inode,
+                    handle,
+                    offset: 0,
+                    length,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("read DATA")
+        };
+        assert_eq!(bytes, payload[..length as usize]);
+    };
+    read(4_096);
+    let warmed = appliance.verified_read_cache_status();
+    assert!(
+        warmed.compression_attempts() > before,
+        "demand reads still admit verified bytes"
+    );
+    read(4_096);
+    let reread = appliance.verified_read_cache_status();
+    assert!(
+        reread.hits() > warmed.hits(),
+        "first read {warmed:?}\nsecond read {reread:?}"
+    );
+    read(1_024 * 1_024);
+
+    // A live explicit Share override wins over the disabled default.
+    namespace
+        .replace_share_reduction(false, vec![(ROOT_INODE, true)])
+        .unwrap();
+    let enabled_before = writer_cache_work(&appliance);
+    let (enabled_inode, enabled_handle) = create(&appliance, b"enabled-exact");
+    write(
+        &appliance,
+        enabled_inode,
+        enabled_handle,
+        0,
+        &payload[8 * MIB..10 * MIB],
+    );
+    appliance.checkpoint().unwrap();
+    let enabled_after = writer_cache_work(&appliance);
+    assert!(
+        enabled_after.0 > enabled_before.0,
+        "an enabled share must offer uncached independent Bases"
+    );
+
+    namespace
+        .replace_share_reduction(true, vec![(ROOT_INODE, false)])
+        .unwrap();
+    let disabled_before = writer_cache_work(&appliance);
+    write(
+        &appliance,
+        enabled_inode,
+        enabled_handle,
+        2 * MIB,
+        &payload[16 * MIB..18 * MIB],
+    );
+    appliance.checkpoint().unwrap();
+    assert_eq!(writer_cache_work(&appliance), disabled_before);
 }

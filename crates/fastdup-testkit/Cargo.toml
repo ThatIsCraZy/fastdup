@@ -11,5 +11,8 @@ fastdup-format.workspace = true
 fastdup-store.workspace = true
 rustix.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

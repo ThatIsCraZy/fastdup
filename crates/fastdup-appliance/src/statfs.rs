@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, RwLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fastdup_posix::{InodeId, Namespace, StatFsSnapshot, StatFsSource};
 
@@ -15,6 +16,8 @@ const BASIS_POINTS: u64 = 10_000;
 const STATFS_BLOCK_BYTES: u32 = 4_096;
 const MAXIMUM_NAME_BYTES: u32 = 255;
 const STATFS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+// A sample also inspects the Small-File project. Coalesce bursts of commits.
+const MINIMUM_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StatFsOverride {
@@ -87,25 +90,6 @@ struct SmallFileCapacitySource {
 }
 
 impl TieredStatFsSource {
-    /// Opens a cached tier-capacity source.
-    ///
-    /// Physical capacity is sampled before this function returns and refreshed
-    /// every five seconds by one dedicated thread. An explicit reporting
-    /// override keeps the client snapshot fixed while physical observations
-    /// continue feeding mutation admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when either initial backing-filesystem observation or
-    /// refresher-thread creation fails.
-    pub fn open(
-        data_root: impl Into<PathBuf>,
-        metadata_root: impl Into<PathBuf>,
-        capacity_override: Option<StatFsOverride>,
-    ) -> io::Result<Self> {
-        Self::open_inner(data_root, metadata_root, capacity_override, None)
-    }
-
     /// Opens the physical capacity source with a separately bounded Small-File
     /// project. Its cached headroom participates in synchronous mutation
     /// admission while the client-visible `statfs` view remains DATA-based.
@@ -127,31 +111,14 @@ impl TieredStatFsSource {
                 "Small-File hard limit must be nonzero",
             ));
         }
-        Self::open_inner(
-            data_root,
-            metadata_root,
-            capacity_override,
-            Some(SmallFileCapacitySource {
-                root: small_file_root.into(),
-                hard_limit_bytes: small_file_hard_limit_bytes,
-            }),
-        )
-    }
-
-    fn open_inner(
-        data_root: impl Into<PathBuf>,
-        metadata_root: impl Into<PathBuf>,
-        capacity_override: Option<StatFsOverride>,
-        small_file: Option<SmallFileCapacitySource>,
-    ) -> io::Result<Self> {
+        let small_file = SmallFileCapacitySource {
+            root: small_file_root.into(),
+            hard_limit_bytes: small_file_hard_limit_bytes,
+        };
         let data_root = data_root.into();
         let metadata_root = metadata_root.into();
-        let (initial, capacity) = sample_paths(
-            &data_root,
-            &metadata_root,
-            capacity_override,
-            small_file.as_ref(),
-        )?;
+        let (initial, capacity) =
+            sample_paths(&data_root, &metadata_root, capacity_override, &small_file)?;
         let governor = Arc::new(
             CommitCapacityGovernor::new(capacity)
                 .map_err(|error| io::Error::new(io::ErrorKind::StorageFull, error))?,
@@ -250,15 +217,14 @@ fn sample_paths(
     data_root: &Path,
     metadata_root: &Path,
     capacity_override: Option<StatFsOverride>,
-    small_file: Option<&SmallFileCapacitySource>,
+    small_file: &SmallFileCapacitySource,
 ) -> io::Result<(StatFsSnapshot, CommitCapacitySnapshot)> {
     let metadata = TierCapacity::read(metadata_root)?;
     let data = TierCapacity::read(data_root)?;
     Ok((
         snapshot_from_tiers(Some(data), metadata, capacity_override)?,
-        commit_capacity_from_tiers(data, metadata)?.with_small_file_available_bytes(
-            small_file.map_or(Ok(u64::MAX), small_file_available_bytes)?,
-        ),
+        commit_capacity_from_tiers(data, metadata)?
+            .with_small_file_available_bytes(small_file_available_bytes(small_file)?),
     ))
 }
 
@@ -268,41 +234,56 @@ fn spawn_refresher(
     data_root: PathBuf,
     metadata_root: PathBuf,
     capacity_override: Option<StatFsOverride>,
-    small_file: Option<SmallFileCapacitySource>,
+    small_file: SmallFileCapacitySource,
 ) -> io::Result<()> {
     let weak_snapshot = Arc::downgrade(snapshot);
     let weak_governor = Arc::downgrade(governor);
+    let refresh = governor.subscribe_refresh();
     thread::Builder::new()
         .name("fastdup-statfs".to_owned())
         .spawn(move || {
             refresh_loop(
+                &refresh,
                 &weak_snapshot,
                 &weak_governor,
                 &data_root,
                 &metadata_root,
                 capacity_override,
-                small_file.as_ref(),
+                &small_file,
             );
         })?;
     Ok(())
 }
 
 fn refresh_loop(
+    refresh: &Receiver<()>,
     weak_snapshot: &Weak<RwLock<StatFsSnapshot>>,
     weak_governor: &Weak<CommitCapacityGovernor>,
     data_root: &Path,
     metadata_root: &Path,
     capacity_override: Option<StatFsOverride>,
-    small_file: Option<&SmallFileCapacitySource>,
+    small_file: &SmallFileCapacitySource,
 ) {
+    let mut last_sample = Instant::now();
     loop {
-        thread::sleep(STATFS_REFRESH_INTERVAL);
+        match refresh.recv_timeout(STATFS_REFRESH_INTERVAL) {
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) => {
+                if let Some(wait) = MINIMUM_REFRESH_INTERVAL.checked_sub(last_sample.elapsed()) {
+                    thread::sleep(wait);
+                    // This observation also covers any wake during the wait.
+                    let _ = refresh.try_recv();
+                }
+            }
+        }
         let Some(snapshot) = weak_snapshot.upgrade() else {
             return;
         };
         let Some(governor) = weak_governor.upgrade() else {
             return;
         };
+        last_sample = Instant::now();
         let observation_epoch = governor.begin_observation();
         let sampled = sample_paths(data_root, metadata_root, capacity_override, small_file);
         let Ok(mut cached) = snapshot.write() else {

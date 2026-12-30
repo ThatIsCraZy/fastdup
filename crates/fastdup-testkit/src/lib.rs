@@ -315,15 +315,32 @@ impl MemoryStorageIo {
         let mut state = self.lock();
         state.fail_before = None;
         state.fail_after = None;
+        state.selected_fault = None;
     }
 
     /// Arms one fault position after fixture setup has finished. Cache-resident
     /// reads can shorten an operation sequence, so a replay must arm against its
     /// own baseline rather than a position recorded by another storage.
     pub fn arm_failpoint(&self, fail_after: bool, operation_position: usize) {
+        self.lock().arm_position(fail_after, operation_position);
+    }
+
+    /// Fails one operation of the selected kind after skipping `skip` such
+    /// operations from this point. Cache hits can omit intervening reads.
+    pub fn arm_operation_failpoint(
+        &self,
+        fail_after: bool,
+        operation: StorageOperation,
+        skip: usize,
+    ) {
         let mut state = self.lock();
-        state.fail_before = (!fail_after).then_some(operation_position);
-        state.fail_after = fail_after.then_some(operation_position);
+        state.fail_before = None;
+        state.fail_after = None;
+        state.selected_fault = Some(SelectedFault {
+            fail_after,
+            operation,
+            skip,
+        });
     }
 
     #[must_use]
@@ -334,6 +351,18 @@ impl MemoryStorageIo {
     #[must_use]
     pub fn operations(&self) -> Vec<StorageOperation> {
         self.lock().operations.clone()
+    }
+
+    /// Successful whole-object reads since the given operation count, in
+    /// order. A missing slot probe or rejected oversize object has no payload.
+    #[must_use]
+    pub fn whole_reads_since(&self, baseline: usize) -> Vec<String> {
+        let state = self.lock();
+        let reads = &state.whole_reads;
+        reads[reads.partition_point(|(position, _)| *position < baseline)..]
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, StorageState> {
@@ -390,30 +419,43 @@ impl StorageIo for MemoryStorageIo {
             .get_mut(&file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file inode does not exist"))?;
         if end > file.live.len() {
-            file.live.resize(end, 0);
+            // Only a hole needs zeroes. The new bytes replace the entire old
+            // suffix on an extending write, including a partial overlap.
+            file.live.resize(offset, 0);
+            file.live.extend_from_slice(bytes);
+        } else {
+            file.live[offset..end].copy_from_slice(bytes);
         }
-        file.live[offset..end].copy_from_slice(bytes);
         state.finish(position)
     }
 
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.read_bounded(name, u64::MAX)?
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
         let mut state = self.lock();
         let position = state.begin(StorageOperation::Read)?;
         validate_name(name)?;
         let file_id = state.file_id(name)?;
         let bytes = if let Some(substitution) = &state.read_substitution {
-            substitution.clone()
+            substitution
         } else {
-            state
+            &state
                 .files
                 .get(&file_id)
-                .map(|file| file.live.clone())
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "file inode does not exist")
                 })?
+                .live
         };
+        let result = (bytes.len() as u64 <= maximum).then(|| bytes.clone());
         state.finish(position)?;
-        Ok(bytes)
+        if result.is_some() {
+            state.whole_reads.push((position, name.to_owned()));
+        }
+        Ok(result)
     }
 
     fn object_len(&self, name: &str) -> io::Result<u64> {
@@ -566,6 +608,11 @@ impl StorageIo for PausedStorageIo {
         self.inner.read(name)
     }
 
+    fn read_bounded(&self, name: &str, maximum: u64) -> io::Result<Option<Vec<u8>>> {
+        self.pause_before(StorageOperation::Read, Some(name));
+        self.inner.read_bounded(name, maximum)
+    }
+
     fn object_len(&self, name: &str) -> io::Result<u64> {
         self.pause_before(StorageOperation::ObjectLen, Some(name));
         self.inner.object_len(name)
@@ -614,15 +661,40 @@ struct StorageState {
     durable_directory: BTreeMap<String, u64>,
     files: BTreeMap<u64, MemoryFile>,
     operations: Vec<StorageOperation>,
+    whole_reads: Vec<(usize, String)>,
     fail_before: Option<usize>,
     fail_after: Option<usize>,
+    selected_fault: Option<SelectedFault>,
     read_substitution: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SelectedFault {
+    fail_after: bool,
+    operation: StorageOperation,
+    skip: usize,
+}
+
 impl StorageState {
+    fn arm_position(&mut self, fail_after: bool, position: usize) {
+        self.selected_fault = None;
+        self.fail_before = (!fail_after).then_some(position);
+        self.fail_after = fail_after.then_some(position);
+    }
+
     fn begin(&mut self, operation: StorageOperation) -> io::Result<usize> {
         let position = self.operations.len();
         self.operations.push(operation);
+        if let Some(fault) = self.selected_fault.as_mut()
+            && fault.operation == operation
+        {
+            if fault.skip == 0 {
+                let fail_after = fault.fail_after;
+                self.arm_position(fail_after, position);
+            } else {
+                fault.skip -= 1;
+            }
+        }
         if self.fail_before == Some(position) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -674,4 +746,41 @@ fn validate_name(name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_fault_counts_matching_operations_from_arming_only() {
+        for fail_after in [false, true] {
+            let io = MemoryStorageIo::new();
+            io.create_new("file").unwrap();
+            io.write_at("file", 0, b"a").unwrap();
+            io.arm_operation_failpoint(fail_after, StorageOperation::WriteAt, 1);
+            io.write_at("file", 1, b"b").unwrap();
+            assert_eq!(io.read("file").unwrap(), b"ab");
+            let error = io.write_at("file", 2, b"c").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(
+                io.read("file").unwrap(),
+                if fail_after { b"abc".as_slice() } else { b"ab" }
+            );
+            io.write_at("file", 2, b"d").unwrap();
+            assert_eq!(io.read("file").unwrap(), b"abd");
+        }
+    }
+
+    #[test]
+    fn extending_writes_preserve_overlaps_and_zero_only_holes() {
+        let io = MemoryStorageIo::new();
+        io.create_new("file").unwrap();
+        io.write_at("file", 0, b"abc").unwrap();
+        io.write_at("file", 3, b"de").unwrap();
+        io.write_at("file", 2, b"XYZ!").unwrap();
+        io.write_at("file", 1, b"B").unwrap();
+        io.write_at("file", 8, b"+").unwrap();
+        assert_eq!(io.read("file").unwrap(), b"aBXYZ!\0\0+");
+    }
 }
