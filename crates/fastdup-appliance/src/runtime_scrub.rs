@@ -137,6 +137,100 @@ pub fn start(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_scrub_worker(
+    required: fastdup_store::PendingDataVerification,
+    containers: &ContainerRepository<MaintenanceContainerStorage>,
+    indexes: &ExactIndexRunRepository<FsStorageIo>,
+    control: &Arc<Control>,
+    progress_storage: (FsStorageIo, [u8; 32]),
+    read_cache: &fastdup_store::VerifiedReadCache,
+    journal: &mut Option<ScrubProgress<FsStorageIo>>,
+    collector: &mut PinCollection,
+) -> io::Result<()> {
+    fastdup_store::set_background_io_priority().map_err(io::Error::other)?;
+    rustix::process::nice(10).map_err(io::Error::from)?;
+    *journal = ScrubProgress::open(progress_storage.0, progress_storage.1, unix_seconds())
+        .inspect_err(progress_warning)
+        .ok();
+    let mut coverage = ScrubCoverage::new(required);
+    let mut last_sync = Instant::now();
+    let mut unsynced = 0;
+    let names = containers
+        .recovery_container_snapshot()
+        .map_err(io::Error::other)?;
+    control.progress.lock().expect("scrub progress lock").total = names.len();
+    control.report("running", None);
+    let paced = PacedStorage {
+        inner: containers.storage().clone(),
+        control: Arc::clone(control),
+        fast_resume: false,
+    };
+    let repository = containers.with_maintenance_storage(paced);
+    let index = indexes.pin_active_generation();
+    let fast_repository = repository.with_maintenance_storage(PacedStorage {
+        inner: repository.storage().inner.clone(),
+        control: Arc::clone(control),
+        fast_resume: true,
+    });
+    let mut resume_pool = None;
+    let mut remaining = names.as_slice();
+    while !remaining.is_empty() {
+        control.check_cancelled()?;
+        let width = control.resume_width();
+        let width = journal
+            .as_ref()
+            .map_or(width.min(remaining.len()), |progress| {
+                progress.resume_batch_len(remaining, width)
+            });
+        let (batch, rest) = remaining.split_at(width);
+        remaining = rest;
+        let resumed = resume_batch(
+            &fast_repository,
+            batch,
+            &mut coverage,
+            journal,
+            &mut resume_pool,
+            &mut |entry| collector.observe(entry, index.as_deref()),
+        )?;
+        let pending = pending_ids(batch, &resumed);
+        if !pending.is_empty() && resume_pool.is_none() {
+            resume_pool = Some(ScrubResumePool::new()?);
+        }
+        if let Some(id) = pending.first() {
+            control.set_current(*id);
+        }
+        let verified = verify_batch(
+            &repository,
+            &pending,
+            index.as_deref(),
+            &mut coverage,
+            resume_pool.as_ref().expect("scrub workers initialized"),
+            read_cache,
+        )?;
+        for entry in &verified {
+            collector.observe(entry, index.as_deref());
+        }
+        record_verified_batch(
+            control,
+            batch,
+            resumed,
+            verified,
+            journal,
+            &mut unsynced,
+            &mut last_sync,
+        )?;
+    }
+    coverage.finish().map_err(io::Error::other)?;
+    if let Some(progress) = journal
+        && let Err(error) = progress.complete()
+    {
+        progress_warning(&error);
+        *journal = None;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_with_control(
     required: fastdup_store::PendingDataVerification,
     containers: ContainerRepository<MaintenanceContainerStorage>,
@@ -157,90 +251,16 @@ fn start_with_control(
             );
             let mut journal = None;
             let mut collector = PinCollection::default();
-            let result = (|| {
-                fastdup_store::set_background_io_priority().map_err(io::Error::other)?;
-                rustix::process::nice(10).map_err(io::Error::from)?;
-                journal =
-                    ScrubProgress::open(progress_storage.0, progress_storage.1, unix_seconds())
-                        .inspect_err(progress_warning)
-                        .ok();
-                let mut coverage = ScrubCoverage::new(required);
-                let mut last_sync = Instant::now();
-                let mut unsynced = 0;
-                let names = containers
-                    .recovery_container_snapshot()
-                    .map_err(io::Error::other)?;
-                control.progress.lock().expect("scrub progress lock").total = names.len();
-                control.report("running", None);
-                let paced = PacedStorage {
-                    inner: containers.storage().clone(),
-                    control: Arc::clone(&control),
-                    fast_resume: false,
-                };
-                let repository = containers.with_maintenance_storage(paced);
-                let index = indexes.pin_active_generation();
-                let fast_repository = repository.with_maintenance_storage(PacedStorage {
-                    inner: repository.storage().inner.clone(),
-                    control: Arc::clone(&control),
-                    fast_resume: true,
-                });
-                let mut resume_pool = None;
-                let mut remaining = names.as_slice();
-                while !remaining.is_empty() {
-                    control.check_cancelled()?;
-                    let width = control.resume_width();
-                    let width = journal
-                        .as_ref()
-                        .map_or(width.min(remaining.len()), |progress| {
-                            progress.resume_batch_len(remaining, width)
-                        });
-                    let (batch, rest) = remaining.split_at(width);
-                    remaining = rest;
-                    let resumed = resume_batch(
-                        &fast_repository,
-                        batch,
-                        &mut coverage,
-                        &mut journal,
-                        &mut resume_pool,
-                        &mut |entry| collector.observe(entry, index.as_deref()),
-                    )?;
-                    let pending = pending_ids(batch, &resumed);
-                    if !pending.is_empty() && resume_pool.is_none() {
-                        resume_pool = Some(ScrubResumePool::new()?);
-                    }
-                    if let Some(id) = pending.first() {
-                        control.set_current(*id);
-                    }
-                    let verified = verify_batch(
-                        &repository,
-                        &pending,
-                        index.as_deref(),
-                        &mut coverage,
-                        resume_pool.as_ref().expect("scrub workers initialized"),
-                        &read_cache,
-                    )?;
-                    for entry in &verified {
-                        collector.observe(entry, index.as_deref());
-                    }
-                    record_verified_batch(
-                        &control,
-                        batch,
-                        resumed,
-                        verified,
-                        &mut journal,
-                        &mut unsynced,
-                        &mut last_sync,
-                    )?;
-                }
-                coverage.finish().map_err(io::Error::other)?;
-                if let Some(progress) = &mut journal
-                    && let Err(error) = progress.complete()
-                {
-                    progress_warning(&error);
-                    journal = None;
-                }
-                Ok::<_, io::Error>(())
-            })();
+            let result = run_scrub_worker(
+                required,
+                &containers,
+                &indexes,
+                &control,
+                progress_storage,
+                &read_cache,
+                &mut journal,
+                &mut collector,
+            );
             sync_progress(&mut journal);
             let gc_permitted = result.is_ok() && collector.install(&pins);
             control.finish(result, &namespace, gc_permitted);

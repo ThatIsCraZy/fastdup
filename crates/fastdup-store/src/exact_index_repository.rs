@@ -7118,7 +7118,7 @@ mod tests {
             .page_cache
             .apply_pressure_snapshot(projection_snapshot());
 
-        let progress = repository
+        let _progress = repository
             .warm_active_generation(&ExactCacheWarmPolicy::default(), None)
             .unwrap();
         let warmed = repository

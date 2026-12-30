@@ -74,7 +74,7 @@ and [scrub diagnosis and regression evidence](docs/testing/scrub-metadata-reads-
 
 **Development compatibility:** older binaries without Similarity profile v3
 reject v3 index families. Do not infer downgrade compatibility from the shared
-0.8.1 version number; see [ADR 0106](docs/adr/0106-drop-the-length-band-from-similarity-buckets.md).
+0.8.1 version number.
 
 ## New in v0.8.1 · 19 September 2026
 
@@ -327,8 +327,7 @@ That is evidence for the language choice, not a measured security multiplier
 for fastdup or a comparison with a specific legacy appliance. fastdup uses
 narrow `unsafe` interfaces and native dependencies, including Samba and codec
 libraries. Memory safety does not establish overall security or production
-readiness. Our [Rust architecture policy](docs/adr/0026-start-with-safe-deep-rust-modules.md)
-and [measured unsafe boundaries](docs/benchmarks/hotpath-implementation3-2026-09-05.md#reproduktion-und-unsafe-nachweis)
+readiness. The [measured unsafe boundaries](docs/benchmarks/hotpath-implementation3-2026-09-05.md#reproduktion-und-unsafe-nachweis)
 document the implementation approach.
 
 ## Install on Rocky Linux 10
@@ -519,7 +518,6 @@ cargo build --release -p fastdup-appliance
 Cargo creates `CARGO_TARGET_DIR` itself; do not pre-create that directory.
 
 - [Domain language](CONTEXT.md)
-- [Architecture Decision Records](docs/adr/)
 - [Durable format specifications](docs/specs/)
 - [Test plans](docs/testing/)
 - [Operations guides](docs/operations/)

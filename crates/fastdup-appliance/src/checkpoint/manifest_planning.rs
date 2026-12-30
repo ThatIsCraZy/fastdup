@@ -174,60 +174,21 @@ where
         Ok((durable_inodes, successor_proofs))
     }
 
-    pub(super) fn publish_generation(
+    fn build_committed_installs(
         &self,
         commit: &NamespaceCommit,
-        manifests: Vec<ManifestPublication>,
-        retained_ranges: &RetainedManifestRanges,
-    ) -> Result<CommitRecord, DurableNamespaceError> {
-        let predecessor = *self
-            .installed_predecessor
-            .lock()
-            .expect("ASSERT: installed predecessor lock poisoned");
-        let phase = self
-            .checkpoint_timings
-            .begin(CheckpointStage::MetadataManifests);
-        let (durable_inodes, successor_proofs) =
-            self.publish_manifest_plans(commit, manifests, predecessor, retained_ranges)?;
-        drop(phase);
-        let mut installs = Vec::new();
-        installs
-            .try_reserve_exact(commit.inodes().len())
-            .map_err(|_| DurableNamespaceError::OutOfMemory)?;
-        let phase = self
-            .checkpoint_timings
-            .begin(CheckpointStage::NamespaceRoot);
-        let root = namespace_root_for_commit(commit, durable_inodes)?;
-        drop(phase);
-        let fallback = self
-            .manifest_readers
-            .online_graph_verifier(self.containers.clone());
-        let graph_verifier = OnlineSuccessorVerifier {
-            proofs: Arc::clone(&self.online_dependency_proofs),
-            fallback,
-        };
-        let phase = self
-            .checkpoint_timings
-            .begin(CheckpointStage::NamespaceCommit);
-        let committed = self
-            .generations
-            .commit_namespace_with_successor_proofs_using(
-                &root,
-                &self.containers,
-                predecessor,
-                &successor_proofs,
-                &graph_verifier,
-            )?;
-        drop(phase);
-        let _phase = self
-            .checkpoint_timings
-            .begin(CheckpointStage::NamespaceInstall);
-        let (record, verified_files) = committed.into_parts();
+        root: &NamespaceRoot,
+        verified_files: Vec<VerifiedCommittedFile<C>>,
+    ) -> Result<(Vec<CommittedFileInstall>, Vec<InstalledManifest>), DurableNamespaceError> {
         assert_eq!(
             verified_files.len(),
             commit.inodes().len(),
             "ASSERT: committed DATA proof must cover every frozen inode"
         );
+        let mut installs = Vec::new();
+        installs
+            .try_reserve_exact(verified_files.len())
+            .map_err(|_| DurableNamespaceError::OutOfMemory)?;
         let mut next_manifests = Vec::new();
         next_manifests
             .try_reserve_exact(verified_files.len())
@@ -275,6 +236,56 @@ where
                 installed,
             ));
         }
+        Ok((installs, next_manifests))
+    }
+
+    pub(super) fn publish_generation(
+        &self,
+        commit: &NamespaceCommit,
+        manifests: Vec<ManifestPublication>,
+        retained_ranges: &RetainedManifestRanges,
+    ) -> Result<CommitRecord, DurableNamespaceError> {
+        let predecessor = *self
+            .installed_predecessor
+            .lock()
+            .expect("ASSERT: installed predecessor lock poisoned");
+        let phase = self
+            .checkpoint_timings
+            .begin(CheckpointStage::MetadataManifests);
+        let (durable_inodes, successor_proofs) =
+            self.publish_manifest_plans(commit, manifests, predecessor, retained_ranges)?;
+        drop(phase);
+        let phase = self
+            .checkpoint_timings
+            .begin(CheckpointStage::NamespaceRoot);
+        let root = namespace_root_for_commit(commit, durable_inodes)?;
+        drop(phase);
+        let fallback = self
+            .manifest_readers
+            .online_graph_verifier(self.containers.clone());
+        let graph_verifier = OnlineSuccessorVerifier {
+            proofs: Arc::clone(&self.online_dependency_proofs),
+            fallback,
+        };
+        let phase = self
+            .checkpoint_timings
+            .begin(CheckpointStage::NamespaceCommit);
+        let committed = self
+            .generations
+            .commit_namespace_with_successor_proofs_using(
+                &root,
+                &self.containers,
+                predecessor,
+                &successor_proofs,
+                &graph_verifier,
+            )?;
+        drop(phase);
+        let _phase = self
+            .checkpoint_timings
+            .begin(CheckpointStage::NamespaceInstall);
+        let (record, verified_files) = committed.into_parts();
+        let (installs, next_manifests) =
+            self.build_committed_installs(commit, &root, verified_files)?;
         self.namespace.complete_commit(commit, installs)?;
         *self
             .manifests

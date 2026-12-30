@@ -2580,9 +2580,9 @@ function Application() {
                 aria-expanded={accountOpen}
                 onClick={() => setAccountOpen((value) => !value)}
               >
-                <span className="avatar">{session.username.slice(0, 2).toUpperCase()}</span>
+                <span className="avatar">{session.username.slice(0, 2).toUpperCase()}</span>{" "}
                 <span>
-                  <strong>{session.username}</strong>
+                  <strong>{session.username}</strong>{" "}
                   <small>Administrator</small>
                 </span>
                 <ChevronDown size={14} />

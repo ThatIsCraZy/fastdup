@@ -3779,9 +3779,9 @@ impl Namespace {
         uid: u32,
         inode: InodeId,
         current_uid: u32,
-        current_gid: u32,
+        current_group: u32,
         requested_uid: Option<u32>,
-        requested_gid: Option<u32>,
+        requested_group: Option<u32>,
     ) -> bool {
         self.immutability_authority
             .read()
@@ -3790,19 +3790,20 @@ impl Namespace {
             .get(&inode)
             .is_some_and(|rule| {
                 uid == rule.authority_uid
-                    && ((current_uid == rule.writer_uid && current_gid == rule.writer_gid)
-                        || (current_uid == rule.authority_uid && current_gid == rule.authority_gid)
-                        || (current_uid == rule.repository_uid
-                            && current_gid == rule.repository_gid)
-                        || (current_uid == rule.repository_uid && current_gid == rule.writer_gid)
-                        || (current_uid == rule.writer_uid && current_gid == rule.repository_gid)
-                        || (current_uid == rule.repository_uid
-                            && current_gid == rule.authority_gid)
+                    && ((current_uid == rule.writer_uid && current_group == rule.writer_gid)
                         || (current_uid == rule.authority_uid
-                            && current_gid == rule.repository_gid))
+                            && current_group == rule.authority_gid)
+                        || (current_uid == rule.repository_uid
+                            && current_group == rule.repository_gid)
+                        || (current_uid == rule.repository_uid && current_group == rule.writer_gid)
+                        || (current_uid == rule.writer_uid && current_group == rule.repository_gid)
+                        || (current_uid == rule.repository_uid
+                            && current_group == rule.authority_gid)
+                        || (current_uid == rule.authority_uid
+                            && current_group == rule.repository_gid))
                     && requested_uid.is_none_or(|requested| requested == rule.repository_uid)
-                    && requested_gid.is_none_or(|requested| requested == rule.repository_gid)
-                    && (requested_uid.is_some() || requested_gid.is_some())
+                    && requested_group.is_none_or(|requested| requested == rule.repository_gid)
+                    && (requested_uid.is_some() || requested_group.is_some())
             })
     }
 

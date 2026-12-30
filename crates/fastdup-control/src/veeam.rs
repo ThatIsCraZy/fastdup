@@ -47,34 +47,34 @@ pub fn immutability_identity() -> Option<ImmutabilityIdentity> {
     if leader <= 1 {
         return None;
     }
-    let (authority_uid, authority_gid) =
+    let (authority_uid, authority_group) =
         service_host_identity(leader, "veeamimmurepo.service", "veeamimmureposvc")?;
-    let (writer_uid, writer_gid) =
+    let (writer_uid, writer_group) =
         service_host_identity(leader, "veeamtransport.service", "veeamtransport")?;
     let uid_map = std::fs::read_to_string(format!("/proc/{leader}/uid_map")).ok()?;
     let gid_map = std::fs::read_to_string(format!("/proc/{leader}/gid_map")).ok()?;
     let handoff_uid = map_guest_id(0, &uid_map)?;
-    let handoff_gid = map_guest_id(0, &gid_map)?;
+    let handoff_group = map_guest_id(0, &gid_map)?;
     if authority_uid != handoff_uid
         || authority_uid == 0
-        || authority_gid == 0
+        || authority_group == 0
         || writer_uid == 0
-        || writer_gid == 0
+        || writer_group == 0
         || handoff_uid == 0
-        || handoff_gid == 0
-        || !host_id_is_shifted_and_mapped(authority_gid, &gid_map)
+        || handoff_group == 0
+        || !host_id_is_shifted_and_mapped(authority_group, &gid_map)
         || !host_id_is_shifted_and_mapped(writer_uid, &uid_map)
-        || !host_id_is_shifted_and_mapped(writer_gid, &gid_map)
+        || !host_id_is_shifted_and_mapped(writer_group, &gid_map)
     {
         return None;
     }
     Some(ImmutabilityIdentity {
         authority_uid,
-        authority_gid,
+        authority_gid: authority_group,
         writer_uid,
-        writer_gid,
+        writer_gid: writer_group,
         handoff_uid,
-        handoff_gid,
+        handoff_gid: handoff_group,
     })
 }
 

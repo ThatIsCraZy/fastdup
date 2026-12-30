@@ -1,0 +1,25 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/fastdup-ui/package-lock.json
+      - name: Install Web UI dependencies
+        working-directory: web/fastdup-ui
+        run: npm ci
+      - name: Run deterministic verification gate
+        run: ./scripts/verify.sh

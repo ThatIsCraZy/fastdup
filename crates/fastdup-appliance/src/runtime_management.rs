@@ -554,7 +554,7 @@ fn apply_immutability_rules(
         .into_iter()
         .map(|rule| {
             let authority_gid = rule.authority_gid.unwrap_or(rule.authority_uid);
-            let (handoff_uid, handoff_gid) = match (rule.handoff_uid, rule.handoff_gid) {
+            let (handoff_uid, handoff_group) = match (rule.handoff_uid, rule.handoff_gid) {
                 (Some(uid), Some(gid)) => (uid, gid),
                 (None, None) => (rule.authority_uid, rule.authority_uid),
                 _ => {
@@ -563,12 +563,12 @@ fn apply_immutability_rules(
                     );
                 }
             };
-            let (writer_uid, writer_gid) = match (rule.writer_uid, rule.writer_gid) {
+            let (writer_uid, writer_group) = match (rule.writer_uid, rule.writer_gid) {
                 (Some(uid), Some(gid)) => (uid, gid),
                 // Version-one manifests used the handoff identity as both the
                 // source and destination. Preserve that behavior until the
                 // controller publishes the dynamically resolved v5 rule.
-                (None, None) => (handoff_uid, handoff_gid),
+                (None, None) => (handoff_uid, handoff_group),
                 _ => {
                     return Err(
                         "Immutability writer UID and GID must be specified together".to_owned()
@@ -582,9 +582,9 @@ fn apply_immutability_rules(
                         rule.authority_uid,
                         authority_gid,
                         writer_uid,
-                        writer_gid,
+                        writer_group,
                         handoff_uid,
-                        handoff_gid,
+                        handoff_group,
                     )
                 })
                 .ok_or_else(|| "Immutability root inode must be nonzero".to_owned())

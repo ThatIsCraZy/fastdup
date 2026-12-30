@@ -17,7 +17,15 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: { charts: ["echarts", "echarts-for-react"] },
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/echarts/") ||
+            id.includes("node_modules/echarts-for-react/") ||
+            id.includes("node_modules/zrender/")
+          ) {
+            return "charts";
+          }
+        },
       },
     },
   },

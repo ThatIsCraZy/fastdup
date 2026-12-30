@@ -80,8 +80,7 @@ und in der [Scrub-Diagnose mit Regressionen](docs/testing/scrub-metadata-reads-2
 
 **Kompatibilität des Entwicklungsstands:** Ältere Binaries ohne Similarity-Profil
 v3 lehnen v3-Indexfamilien ab. Die gemeinsame Versionsnummer 0.8.1 bedeutet
-keine Downgrade-Kompatibilität; siehe
-[ADR 0106](docs/adr/0106-drop-the-length-band-from-similarity-buckets.md).
+keine Downgrade-Kompatibilität.
 
 ## Neu in v0.8.1 · 19. September 2026
 
@@ -342,8 +341,7 @@ fastdup und kein Vergleich mit einer bestimmten Legacy-Appliance. fastdup
 nutzt eng begrenzte `unsafe`-Schnittstellen und native Abhängigkeiten,
 darunter Samba und Codec-Bibliotheken. Speichersicherheit allein belegt weder
 Gesamtsicherheit noch Produktionsreife. Die
-[Rust-Architekturentscheidung](docs/adr/0026-start-with-safe-deep-rust-modules.md)
-und die [gemessenen Unsafe-Grenzen](docs/benchmarks/hotpath-implementation3-2026-09-05.md#reproduktion-und-unsafe-nachweis)
+[gemessenen Unsafe-Grenzen](docs/benchmarks/hotpath-implementation3-2026-09-05.md#reproduktion-und-unsafe-nachweis)
 dokumentieren den Ansatz.
 
 ## Auf Rocky Linux 10 installieren
@@ -538,7 +536,6 @@ Cargo legt `CARGO_TARGET_DIR` selbst an; dieses Verzeichnis nicht vorher
 erstellen.
 
 - [Verbindliche Domain-Sprache](CONTEXT.md)
-- [Architecture Decision Records](docs/adr/)
 - [Spezifikationen dauerhafter Formate](docs/specs/)
 - [Testpläne](docs/testing/)
 - [Betriebsanleitungen](docs/operations/)
