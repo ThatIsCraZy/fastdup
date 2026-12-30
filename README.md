@@ -30,51 +30,49 @@ high throughput, while the embedded HTTPS WebUI keeps administration simple.
 > fastdup is a research prototype, not a production backup product. Do not use
 > it as the only copy of important data. Current limitations are listed below.
 
-## Current development · 23 October 2026
+## Current development · 30 December 2026
 
-The `main` branch includes the changes below. The public download remains
-**v0.8.1 / RPM 0.8.1-1** from 19 September; these newer changes are not yet in
-that release.
+On `main`, Veeam can write directly to a **Linux repository in a system
+container**. The WebUI provisions it at `/repository`. This integration is
+experimental. The [public download](https://github.com/ThatIsCraZy/fastdup/releases/tag/v0.8.1)
+remains **v0.8.1 / RPM 0.8.1-1** from 19 September. R56 through R64 are
+development builds.
 
-- **Commit planning uses available CPU capacity.** Advanced Reduction plans
-  chunks in bounded batches, sharing CPU admission with ingest and Container
-  encoding. Publication order and verification remain intact.
-- **Background integrity checks issue fewer small index reads.** Scrub batches
-  Base lookups and validates storage headers once per immutable Run within each
-  batch. Selected Bases still receive fresh payload and identity verification.
-  Worker reads are now attributed to recovery scrub in telemetry.
-- **Similarity finds candidates across chunk lengths.** Bucket profile v3
-  removes the length band while retaining bounded trials and the existing
-  savings threshold. Bases are limited to four times the target length.
-- **An experimental Veeam Linux repository is now integrated.** The WebUI
-  provisions an isolated system container with its own IPv4 configuration,
-  optional logical quota, Advanced Reduction and scoped hardened immutability.
-  A process-scoped adapter translates Veeam reflink requests into native
-  metadata-only range clones while the storage core limits immutable flags to
-  the detected Veeam service identities and repository roots. On one lab
-  appliance, an eight-task Active Full averaged 777 MB/s, a Veeam export issued
-  7,924 native clones for 33.2 GB, Backup Validator succeeded, and an ordinary
-  hardened job completed with protected restore points. See the
-  [qualification report](docs/testing/veeam-service-container-2026-09-20.md) and
-  [operator guide](docs/operations/veeam-service-container.md). This remains an
-  experimental compatibility layer, not real XFS, Veeam certification or a
-  support commitment.
+FastDup keeps verified index pages in memory and limits how much a long
+sequential read can evict. The payload cache releases memory when Veeam
+transport workers start. Batching index lookups saves small reads. Checksum
+verification, XFS and the on-disk format remain in place.
 
-### Measured on controlled fixtures
+### Native Veeam repository measurements
 
-| Change | Before → after | Scope |
-| --- | --- | --- |
-| Commit batch planning | 48.5 ms → 31 ms median (**36.1% shorter**) | Four workers, 128 targets, injected 2-ms index latency; DATA in memory |
-| Scrub index resolution | 4,829,184 B → 1,073,152 B (**77.8% fewer bytes**) | 128 Base keys scattered across three Exact Runs; physical index reads |
+| Measurement on one test appliance | Comparison | Result |
+| --- | --- | ---: |
+| Reads and writes across both volumes per GiB written | R57 → R63 | 484.8 → 308.3 I/Os (−36.4%) |
+| Writes alone per GiB | R57 → R63 | 51.0 → 44.2 (−13.3%) |
+| Full readback of the same eight VBK files | R56 → R64 | 330.0 → 378.5 MiB/s (+14.7%) |
 
-These are isolated comparisons, not end-to-end backup speedups. The latest
-Store and appliance suites passed **653 tests**; 20 were intentionally ignored.
-See the [commit benchmark and VM qualification](docs/testing/commit-similarity-batch-2026-10-23.md)
-and [scrub diagnosis and regression evidence](docs/testing/scrub-metadata-reads-2026-10-23.md).
+The first two rows compare the 8–272 GiB interval of two Active Fulls with
+about 0.63% new data each. Five afternoon Active Fulls completed successfully
+with eight tasks each and a 4 MB block setting. The two R64 runs averaged
+732.5 and 698.1 MiB/s at the FastDup mount. The proportion of new data and
+the cache state varied between runs.
 
-**Development compatibility:** older binaries without Similarity profile v3
-reject v3 index families. Do not infer downgrade compatibility from the shared
-0.8.1 version number.
+All eight SHA-256 digests matched the reference when reading 295.61 GiB
+through the mount. The test did not include a VM restore. All 40 new afternoon
+VBKs had the immutable flag. The eight morning files still lacked it after
+Veeam detected a time jump.
+
+- [Cache, device I/O and immutability](docs/testing/native-cache-2026-12-30.md) ·
+  [Veeam block sizes from 512 KB to 4 MB](docs/testing/native-io-2026-12-30.md) ·
+  [XFS assessment](docs/testing/xfs-vs-block-store-2026-12-30.md) (in German)
+- [Setup and operations](docs/operations/veeam-service-container.md) ·
+  [Fast Clone and Backup Validator](docs/testing/veeam-service-container-2026-09-20.md)
+- [Parallel commit planning](docs/testing/commit-similarity-batch-2026-10-23.md) ·
+  [Batched scrub lookups](docs/testing/scrub-metadata-reads-2026-10-23.md)
+
+**Before downgrading** — Similarity profile v3 finds candidates across chunk
+lengths. Older binaries without v3 support cannot read these index families,
+even if they share the 0.8.1 version number.
 
 ## New in v0.8.1 · 19 September 2026
 
@@ -269,6 +267,10 @@ The following benchmarks document the development builds leading to this
 release; binary hashes and measurement limits are recorded with each run.
 
 ## Measured performance and storage reduction
+
+The [current Veeam measurements](docs/testing/native-cache-2026-12-30.md)
+cover the native Linux repository. The earlier tests below compare reduction
+modes using ISO uploads over SMB and Linux archives.
 
 | Workload | Normal reduction | Advanced Reduction |
 | --- | ---: | ---: |
@@ -500,26 +502,41 @@ storage research, not a drop-in replacement.
 
 ## For developers
 
+The project uses Rust 1.101.0 and Node.js 26. With rustup and npm installed,
+run the same checks as CI from the checkout root. Repeat the two install
+commands when the toolchain or UI dependencies change.
+
 ```bash
-cd /source/fastdup
-
-export RUSTUP_HOME=/source/fastdup/.artifacts/rustup
-export CARGO_HOME=/source/fastdup/.artifacts/cargo
-export CARGO_TARGET_DIR=/source/fastdup/.artifacts/target
-export TMPDIR=/source/fastdup/.artifacts/tmp
-export PATH=/source/fastdup/.artifacts/cargo/bin:$PATH
-
-mkdir -p "$RUSTUP_HOME" "$CARGO_HOME" "$TMPDIR"
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p fastdup-appliance
+rustup toolchain install --no-self-update
+npm --prefix web/fastdup-ui ci
+./scripts/verify.sh
 ```
 
-Cargo creates `CARGO_TARGET_DIR` itself; do not pre-create that directory.
+The script runs the Rust and UI checks in parallel. By default it runs Rust
+library tests. Use `./scripts/verify.sh --full` to include integration, binary
+and documentation tests. Both modes check formatting, architecture and Clippy,
+and build the UI in a temporary directory. To refresh the embedded UI assets,
+run `npm --prefix web/fastdup-ui run build`.
+
+Cargo uses `.artifacts/target` and `.artifacts/tmp`. Before invoking Cargo
+directly on a fresh checkout, run `mkdir -p .artifacts/tmp`. Local development
+and test builds are incremental. Use `CARGO_INCREMENTAL=0` for one-off builds
+with less disk space, or `CARGO_PROFILE_TEST_DEBUG=line-tables-only` for source
+locations in test backtraces.
+
+The standalone commands below also cover test and example targets in Clippy
+and build the release binary.
+
+```bash
+cargo test --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --release -p fastdup-appliance
+```
 
 - [Domain language](CONTEXT.md)
 - [Durable format specifications](docs/specs/)
 - [Test plans](docs/testing/)
+- [Build and test timings](docs/testing/build-time-2026-12-30.md)
 - [Operations guides](docs/operations/)
 - [Reproducible benchmarks](docs/benchmarks/)
 - [Control-plane architecture](docs/operations/control-plane.md)

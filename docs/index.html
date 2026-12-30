@@ -6,11 +6,11 @@
     <title>fastdup · Weniger Speicher. Dieselben Dateien. In Rust.</title>
     <meta
       name="description"
-      content="fastdup macht aus x86-64-Standardhardware eine Storage-Appliance, die gleiche Daten nur einmal speichert: Installation per RPM, Verwaltung per WebUI, Zugriff über SMB und POSIX. Offen dokumentierter Forschungsprototyp."
+      content="FastDup ist eine experimentelle Storage-Appliance für x86-64 mit Deduplizierung und WebUI. Messungen am nativen Veeam-Repository zeigen, wie der Cache die Laufwerke entlastet."
     />
     <meta
       name="keywords"
-      content="deduplication, filesystem, storage appliance, POSIX, FUSE, SMB, Samba, Rust, Rocky Linux, Zstd, backup storage"
+      content="deduplication, filesystem, storage appliance, POSIX, FUSE, SMB, Samba, Veeam, Rust, Rocky Linux, Zstd, backup storage"
     />
     <meta name="theme-color" content="#071016" />
     <meta name="robots" content="index,follow" />
@@ -31,7 +31,7 @@
       content="https://thatiscrazy.github.io/fastdup/assets/webui-overview.png"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="stylesheet" href="site.css?v=20260909-v072" />
+    <link rel="stylesheet" href="site.css?v=20261230" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -58,8 +58,8 @@
       <nav aria-label="Hauptnavigation">
         <a class="lang-de" href="#ueberblick">Überblick</a>
         <a class="lang-en" href="#ueberblick">Overview</a>
-        <a class="lang-de" href="#performance">Leistung</a>
-        <a class="lang-en" href="#performance">Performance</a>
+        <a class="lang-de" href="#development">Leistung</a>
+        <a class="lang-en" href="#development">Performance</a>
         <a class="lang-de" href="#veeam">Veeam</a>
         <a class="lang-en" href="#veeam">Veeam</a>
         <a href="#rust">Rust</a>
@@ -158,20 +158,16 @@
 
       <div class="section-shell release-note">
         <p lang="de" class="lang-de">
-          <b>Aktueller Entwicklungsstand · 23.10.2026:</b> Gebündelte
-          Commit-Planung nutzt mehr CPU-Kapazität; die Hintergrundprüfung spart
-          kleine Metadaten-Reads. Diese Änderungen und das Veeam-Linux-Repository
-          sind im Entwicklungsbranch enthalten. Der Download bleibt beim
-          veröffentlichten RPM 0.8.1-1 vom 19. September.
-          <a href="#development">Neue Messungen und Prüfberichte ↓</a>
+          <b>Entwicklung · 30. Dezember 2026</b> Im nativen Veeam-Repository
+          sank die Zahl der Gerätezugriffe je GiB im vergleichbaren Abschnitt
+          zweier Active Fulls um 36,4 %. Der Download bleibt bei RPM 0.8.1-1.
+          <a href="#development">Messwerte und Testaufbau ↓</a>
         </p>
         <p lang="en" class="lang-en">
-          <b>Current development branch · 23 October 2026:</b> batched commit
-          planning uses more CPU capacity; background integrity checks reduce
-          small metadata reads. These changes and the Veeam Linux repository
-          are in the development branch. The download remains the published
-          RPM 0.8.1-1 from 19 September.
-          <a href="#development">New measurements and test reports ↓</a>
+          <b>Development · 30 December 2026</b> The native Veeam repository
+          used 36.4% fewer device operations per GiB over comparable intervals
+          of two Active Fulls. The download remains RPM 0.8.1-1.
+          <a href="#development">Measurements and test setup ↓</a>
         </p>
       </div>
       <section class="trust-strip" aria-label="Produktmerkmale">
@@ -396,88 +392,248 @@
 
       <section id="development" class="section-shell plain-section">
         <div class="section-heading">
-          <div class="eyebrow lang-de">ENTWICKLUNG · 23.10.2026</div>
-          <div class="eyebrow lang-en">DEVELOPMENT · 23 OCTOBER 2026</div>
-          <h2 lang="de" class="lang-de">Weniger Wartezeit. Weniger Index-Reads.</h2>
-          <h2 lang="en" class="lang-en">Less waiting. Fewer index reads.</h2>
+          <div class="eyebrow lang-de">NATIVES VEEAM-REPOSITORY · 30. DEZEMBER 2026</div>
+          <div class="eyebrow lang-en">NATIVE VEEAM REPOSITORY · 30 DECEMBER 2026</div>
+          <h2 class="lang-de">Weniger Zugriffe beim Backup, schnelleres Rücklesen.</h2>
+          <h2 class="lang-en">Fewer disk operations during backup, faster readback.</h2>
         </div>
-        <p lang="de" class="lang-de section-lead">
-          Die Commit-Planung verarbeitet Chunks parallel unter dem gemeinsamen
-          CPU-Budget. Scrub bündelt Base-Lookups und prüft Storage-Header einmal
-          pro Run und Batch. Base-Inhalte und ihre Identität werden weiterhin
-          frisch geprüft.
+        <p class="lang-de section-lead">
+          FastDup behält geprüfte Indexseiten im RAM, auch wenn ein großer
+          Lesevorgang den Cache füllt. Startet Veeam seine Transportprozesse,
+          gibt der Cache für Nutzdaten Speicher frei. Die Messungen vergleichen
+          Entwicklungsstände auf einer Test-Appliance mit getrennten Volumes
+          für Index und Nutzdaten.
         </p>
-        <p lang="en" class="lang-en section-lead">
-          Commit planning processes chunks in parallel under the shared CPU
-          budget. Scrub batches Base lookups and validates storage headers once
-          per Run and batch. Base contents and their identity still receive
-          fresh verification.
+        <p class="lang-en section-lead">
+          FastDup keeps verified index pages in memory as long reads fill the
+          cache. When Veeam transport workers start, the payload cache frees
+          memory for them. These measurements compare development builds on
+          one test appliance with separate index and data volumes.
         </p>
-        <div class="metric-grid">
+        <div class="metric-grid io-comparison">
           <article>
-            <span class="lang-de metric">36,1 %</span>
-            <span class="lang-en metric">36.1%</span>
-            <strong class="lang-de">kürzere Commit-Dauer im Test</strong>
-            <strong class="lang-en">shorter commit duration in the fixture</strong>
-            <h3 class="lang-de">48,5 ms → 31 ms Median</h3>
-            <h3 class="lang-en">48.5 ms → 31 ms median</h3>
-            <p lang="de" class="lang-de">
-              Vier Worker, 128 Targets, acht wechselnde A/B-Läufe. Simulierte
-              Index-Latenz von 2 ms; DATA und Publikation im RAM.
-            </p>
-            <p lang="en" class="lang-en">
-              Four workers, 128 targets, eight alternating A/B repetitions.
-              Injected 2-ms index latency; DATA and publication in memory.
-            </p>
+            <h3 class="lang-de">Gerätezugriffe je GiB</h3>
+            <h3 class="lang-en">Device I/Os per GiB</h3>
+            <div class="metric"><span class="lang-de">−36,4 %</span><span class="lang-en">−36.4%</span></div>
+            <dl class="io-pair" style="--scale: 500">
+              <div style="--value: 484.8">
+                <dt>R57</dt>
+                <dd><span class="lang-de">484,8</span><span class="lang-en">484.8</span></dd>
+              </div>
+              <div style="--value: 308.3">
+                <dt>R63</dt>
+                <dd><span class="lang-de">308,3</span><span class="lang-en">308.3</span></dd>
+              </div>
+            </dl>
           </article>
           <article>
-            <span class="lang-de metric">77,8 %</span>
-            <span class="lang-en metric">77.8%</span>
-            <strong class="lang-de">weniger physische Index-Lesebytes</strong>
-            <strong class="lang-en">fewer physical index bytes read</strong>
-            <h3 class="lang-de">Scrub mit gestreuten Base-Keys</h3>
-            <h3 class="lang-en">Scrub with scattered Base keys</h3>
-            <p lang="de" class="lang-de">
-              128 Base-Keys über drei Exact Runs verteilt: 4.829.184 auf
-              1.073.152 Bytes. Misst die Index-Auflösung, nicht alle DATA-Reads.
-            </p>
-            <p lang="en" class="lang-en">
-              128 Base keys across three Exact Runs: 4,829,184 to 1,073,152
-              bytes. Measures index resolution, not all DATA reads.
-            </p>
+            <h3 class="lang-de">Davon Schreibvorgänge je GiB</h3>
+            <h3 class="lang-en">Writes alone per GiB</h3>
+            <div class="metric"><span class="lang-de">−13,3 %</span><span class="lang-en">−13.3%</span></div>
+            <dl class="io-pair" style="--scale: 60">
+              <div style="--value: 51.0">
+                <dt>R57</dt>
+                <dd><span class="lang-de">51,0</span><span class="lang-en">51.0</span></dd>
+              </div>
+              <div style="--value: 44.2">
+                <dt>R63</dt>
+                <dd><span class="lang-de">44,2</span><span class="lang-en">44.2</span></dd>
+              </div>
+            </dl>
           </article>
           <article>
-            <span class="metric">653</span>
-            <strong class="lang-de">Tests bestanden</strong>
-            <strong class="lang-en">tests passed</strong>
-            <h3>Store &amp; Appliance</h3>
-            <p lang="de" class="lang-de">
-              344 Store- und 309 Appliance-Tests, 20 bewusst ausgenommen.
-              Einschließlich Korruptionsfällen, frischer Base-Verifikation und
-              einer Regression für verstreute Indexseiten.
-            </p>
-            <p lang="en" class="lang-en">
-              344 Store and 309 appliance tests, 20 intentionally ignored.
-              Includes corruption cases, fresh Base verification and a
-              regression for scattered index pages.
-            </p>
+            <h3 class="lang-de">Rücklesen in MiB/s</h3>
+            <h3 class="lang-en">Readback in MiB/s</h3>
+            <div class="metric"><span class="lang-de">+14,7 %</span><span class="lang-en">+14.7%</span></div>
+            <dl class="io-pair" style="--scale: 400">
+              <div style="--value: 330.0">
+                <dt>R56</dt>
+                <dd><span class="lang-de">330,0</span><span class="lang-en">330.0</span></dd>
+              </div>
+              <div style="--value: 378.5">
+                <dt>R64</dt>
+                <dd><span class="lang-de">378,5</span><span class="lang-en">378.5</span></dd>
+              </div>
+            </dl>
           </article>
         </div>
-        <p lang="de" class="lang-de section-lead">
-          Kontrollierte Einzelmessungen, keine Beschleunigungszusage für ganze
-          Backup-Jobs. Similarity-Profil v3 findet zusätzlich Kandidaten über
-          Chunk-Längen hinweg; ältere Binaries ohne v3 können diese neuen
-          Indexfamilien nicht lesen.
-        </p>
-        <p lang="en" class="lang-en section-lead">
-          Controlled, isolated measurements, not a whole-backup speedup claim.
-          Similarity profile v3 also finds candidates across chunk lengths;
-          older binaries without v3 cannot read these new index families.
-        </p>
+        <div class="benchmark-notes">
+          <p class="lang-de">
+            <b>Schreiben mit Veeam.</b> Zwischen 8 und 272 GiB zweier Active Fulls
+            waren jeweils rund 0,63 % der Daten neu. Die Zähler erfassen beide
+            Volumes einschließlich Hintergrundprüfung. Die 36,4 % beziehen sich
+            auf die Anzahl der Zugriffe je logischem GiB. Die Jobdauer sank von
+            462,7 auf 436,5 Sekunden.
+          </p>
+          <p class="lang-en">
+            <b>Writing with Veeam.</b> New data accounted for about 0.63% of the
+            8–272 GiB interval in each Active Full. The counters cover both
+            volumes, including background verification. The 36.4% reduction
+            measures operations per logical GiB. Job duration fell from 462.7 to
+            436.5 seconds.
+          </p>
+          <p class="lang-de">
+            <b>Rücklesen am Mount.</b> Acht parallele Leser lasen dieselben
+            acht VBK-Dateien mit insgesamt 295,61 GiB. Alle SHA-256-Prüfsummen
+            stimmten mit der Referenz überein. R63 erreichte mit 387,0 MiB/s
+            den höchsten Lesedurchsatz. Ein VM-Restore wurde dabei nicht gemessen.
+          </p>
+          <p class="lang-en">
+            <b>Readback through the mount.</b> Eight parallel readers read the
+            same eight VBK files totalling 295.61 GiB. All SHA-256 digests
+            matched the reference. R63 had the highest read throughput at
+            387.0 MiB/s. The test did not measure a VM restore.
+          </p>
+        </div>
         <div class="evidence-links">
-          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/commit-similarity-batch-2026-10-23.md">Commit A/B &amp; VM</a>
-          <a class="lang-de" href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/scrub-metadata-reads-2026-10-23.md">Scrub-Diagnose &amp; Regressionen</a>
-          <a class="lang-en" href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/scrub-metadata-reads-2026-10-23.md">Scrub diagnosis &amp; regressions</a>
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/native-cache-2026-12-30.md">
+            <span class="lang-de">Cache und Messreihen</span><span class="lang-en">Cache and measurements (DE)</span> ↗
+          </a>
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/native-io-2026-12-30.md">
+            <span class="lang-de">Blockgrößen von 512 KB bis 4 MB</span><span class="lang-en">Block sizes from 512 KB to 4 MB (DE)</span> ↗
+          </a>
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/xfs-vs-block-store-2026-12-30.md">
+            <span class="lang-de">Warum XFS bleibt</span><span class="lang-en">Why we kept XFS (DE)</span> ↗
+          </a>
+          <a href="#veeam"><span class="lang-de">Alle fünf Active Fulls</span><span class="lang-en">All five Active Fulls</span> ↓</a>
+          <a href="#performance">SMB &amp; Linux ↓</a>
+        </div>
+      </section>
+
+      <section id="veeam" class="section-shell plain-section">
+        <div class="section-heading">
+          <div class="eyebrow lang-de"><span></span> VEEAM · ENTWICKLUNG AUF MAIN</div>
+          <div class="eyebrow lang-en"><span></span> VEEAM · DEVELOPMENT ON MAIN</div>
+          <h2 class="lang-de">Fünf Active Fulls im Linux-Container.</h2>
+          <h2 class="lang-en">Five Active Fulls in the Linux container.</h2>
+        </div>
+        <p class="lang-de section-lead">
+          Die WebUI richtet auf dem Entwicklungszweig einen isolierten
+          Systemcontainer ein. Veeam schreibt
+          dort direkt nach <code>/repository</code>. Am Nachmittag des
+          30. Dezember 2026 schlossen alle fünf Active Fulls erfolgreich ab,
+          jeweils mit acht Aufgaben, 4 MB Blockgröße und rund 296 GiB.
+        </p>
+        <p class="lang-en section-lead">
+          On the development branch, the WebUI provisions an isolated system
+          container. Veeam writes
+          directly to <code>/repository</code> inside it. All five Active Fulls
+          on the afternoon of 30 December 2026 succeeded, each with eight
+          tasks, a 4 MB block setting and about 296 GiB of writes.
+        </p>
+        <div class="table-wrap" role="region" aria-labelledby="full-results" tabindex="0">
+          <table>
+            <caption id="full-results">
+              <span class="lang-de">Veeam-Laufzeit und Messwerte am Repository</span>
+              <span class="lang-en">Veeam duration and repository measurements</span>
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">RPM</th>
+                <th scope="col">Veeam (s)</th>
+                <th scope="col">FastDup (MiB/s)</th>
+                <th scope="col"><span class="lang-de">Neue Daten</span><span class="lang-en">New data</span> (GiB)</th>
+                <th scope="col"><span class="lang-de">Spitze im Swap</span><span class="lang-en">Peak swap</span> (GiB)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">R56</th>
+                <td><span class="lang-de">596,6</span><span class="lang-en">596.6</span></td>
+                <td><span class="lang-de">497,0</span><span class="lang-en">497.0</span></td>
+                <td><span class="lang-de">11,74</span><span class="lang-en">11.74</span></td>
+                <td><span class="lang-de">2,84</span><span class="lang-en">2.84</span></td>
+              </tr>
+              <tr>
+                <th scope="row">R57</th>
+                <td><span class="lang-de">462,7</span><span class="lang-en">462.7</span></td>
+                <td><span class="lang-de">639,0</span><span class="lang-en">639.0</span></td>
+                <td><span class="lang-de">1,93</span><span class="lang-en">1.93</span></td>
+                <td><span class="lang-de">1,70</span><span class="lang-en">1.70</span></td>
+              </tr>
+              <tr>
+                <th scope="row">R63</th>
+                <td><span class="lang-de">436,5</span><span class="lang-en">436.5</span></td>
+                <td><span class="lang-de">683,8</span><span class="lang-en">683.8</span></td>
+                <td><span class="lang-de">1,90</span><span class="lang-en">1.90</span></td>
+                <td><span class="lang-de">0,00</span><span class="lang-en">0.00</span></td>
+              </tr>
+              <tr>
+                <th scope="row">R64</th>
+                <td><span class="lang-de">411,6</span><span class="lang-en">411.6</span></td>
+                <td><span class="lang-de">732,5</span><span class="lang-en">732.5</span></td>
+                <td><span class="lang-de">1,14</span><span class="lang-en">1.14</span></td>
+                <td><span class="lang-de">0,00</span><span class="lang-en">0.00</span></td>
+              </tr>
+              <tr>
+                <th scope="row">R64b</th>
+                <td><span class="lang-de">431,5</span><span class="lang-en">431.5</span></td>
+                <td><span class="lang-de">698,1</span><span class="lang-en">698.1</span></td>
+                <td><span class="lang-de">1,04</span><span class="lang-en">1.04</span></td>
+                <td><span class="lang-de">0,00</span><span class="lang-en">0.00</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="benchmark-notes">
+          <p class="lang-de">
+            <b>Die Läufe unterscheiden sich.</b> FastDup zählt logische
+            Schreibdaten über das gesamte Messfenster mit kurzem Vor- und
+            Nachlauf. Die Swap-Spalte zeigt den höchsten beobachteten Wert der
+            Veeam-Transportprozesse. Der wechselnde Neudatenanteil beeinflusst
+            den Durchsatz.
+          </p>
+          <p class="lang-en">
+            <b>Conditions varied.</b> FastDup counts logical writes across the
+            entire measurement window, including a short lead-in and tail.
+            Peak swap is the highest observed value for the Veeam transport
+            workers. The changing share of new data affects throughput.
+          </p>
+          <p class="lang-de">
+            <b>R64b verwendet dasselbe Paket wie R64.</b> Nach einer
+            Indexzusammenführung lagen beim Start deutlich weniger Indexseiten
+            im Cache. Später liefen parallel unabhängige SMB-Sitzungen.
+          </p>
+          <p class="lang-en">
+            <b>R64b uses the same package as R64.</b> After index compaction,
+            far fewer index pages were cached at the start of the repeat run.
+            Unrelated SMB sessions overlapped part of that run.
+          </p>
+          <p class="lang-de">
+            <b>Löschschutz.</b> Alle 40 neuen VBK-Dateien vom Nachmittag
+            trugen das Immutable-Attribut. Den acht Dateien vom Morgen fehlte
+            es nach einer Veeam-Zeitsprungwarnung weiterhin. Die konfigurierte
+            Aufbewahrungszeit von sieben Tagen lag außerhalb des Messfensters.
+          </p>
+          <p class="lang-en">
+            <b>Immutability.</b> All 40 new afternoon VBK files had the
+            immutable flag. The eight morning files still lacked it after
+            Veeam detected a time jump. The configured seven-day retention
+            period extended beyond the test window.
+          </p>
+          <p class="lang-de">
+            <b>Fast Clone.</b> Beim separaten Test im September klonte ein
+            Veeam-Export 33,2 GB über 7.924 Metadatenoperationen. Backup
+            Validator bestätigte die Datei. Die experimentelle XFS-Sicht für
+            Veeam läuft über FastDup-FUSE. Eine Veeam-Zertifizierung gibt es nicht.
+          </p>
+          <p class="lang-en">
+            <b>Fast Clone.</b> In a separate September test, a Veeam export
+            cloned 33.2 GB using 7,924 metadata-only clones. Backup Validator
+            accepted the file. The experimental XFS view for Veeam runs on
+            FastDup FUSE. The integration has no Veeam certification.
+          </p>
+        </div>
+        <div class="evidence-links">
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/native-cache-2026-12-30.md">
+            <span class="lang-de">Messprotokoll vom Dezember</span><span class="lang-en">December test report (DE)</span> ↗
+          </a>
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/veeam-service-container-2026-09-20.md">
+            <span class="lang-de">Fast Clone im September</span><span class="lang-en">September Fast Clone test</span> ↗
+          </a>
+          <a href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/operations/veeam-service-container.md">
+            <span class="lang-de">Betriebsanleitung</span><span class="lang-en">Operator guide</span> ↗
+          </a>
         </div>
       </section>
 
@@ -685,106 +841,6 @@
           </div>
         </div>
       </section>
-      <section id="veeam" class="section-shell plain-section">
-        <div class="section-heading">
-          <div class="eyebrow lang-de"><span></span> VEEAM · 20.09.2026</div>
-          <div class="eyebrow lang-en"><span></span> VEEAM · 20 SEPTEMBER 2026</div>
-          <h2 lang="de" class="lang-de">
-            Eigenes Linux-Repository mit Fast Clone und Immutability.
-          </h2>
-          <h2 lang="en" class="lang-en">
-            A dedicated Linux repository with Fast Clone and immutability.
-          </h2>
-        </div>
-        <p lang="de" class="lang-de section-lead">
-          Die WebUI provisioniert einen isolierten Veeam-Servicecontainer mit
-          eigener IPv4-Konfiguration, optionaler Quota, Advanced Reduction und
-          begrenzter Hardened Immutability. Veeam erkennt das Ziel als
-          Linux Hardened Repository und verwendet native Metadaten-Clones.
-        </p>
-        <p lang="en" class="lang-en section-lead">
-          The WebUI provisions an isolated Veeam service container with its own
-          IPv4 configuration, optional quota, Advanced Reduction and scoped
-          hardened immutability. Veeam recognizes the target as a Linux
-          Hardened Repository and uses native metadata-only clones.
-        </p>
-        <div class="metric-grid">
-          <article>
-            <span class="metric">777</span><strong>MB/s</strong>
-            <h3 lang="de" class="lang-de">Active Full · 8 Tasks</h3>
-            <h3 lang="en" class="lang-en">Active Full · 8 tasks</h3>
-            <p lang="de" class="lang-de">
-              304,2 GB in 391,5 Sekunden, einschließlich Aufbau und Abschluss.
-            </p>
-            <p lang="en" class="lang-en">
-              304.2 GB in 391.5 seconds, including setup and finalization.
-            </p>
-          </article>
-          <article>
-            <span class="metric">7.924</span
-            ><strong lang="de" class="lang-de">native Clones</strong
-            ><strong lang="en" class="lang-en">native clones</strong>
-            <h3>Fast Clone</h3>
-            <p lang="de" class="lang-de">
-              Ein Veeam-Export klonte 33,2 GB in 11,7 Sekunden; Backup Validator
-              bestätigte die resultierende Datei.
-            </p>
-            <p lang="en" class="lang-en">
-              A Veeam export cloned 33.2 GB in 11.7 seconds; Backup Validator
-              accepted the resulting file.
-            </p>
-          </article>
-          <article>
-            <span class="metric">7</span
-            ><strong lang="de" class="lang-de">Tage</strong
-            ><strong lang="en" class="lang-en">days</strong>
-            <h3>Hardened Immutability</h3>
-            <p lang="de" class="lang-de">
-              Veeam setzte Retention und Flags, wechselte Lock-Eigentümer und
-              räumte vorherige Locks selbst wieder auf.
-            </p>
-            <p lang="en" class="lang-en">
-              Veeam applied retention and flags, changed lock ownership, and
-              cleaned up preceding locks itself.
-            </p>
-          </article>
-        </div>
-        <div class="benchmark-notes">
-          <p lang="de" class="lang-de">
-            <b>Begrenzte Autorität:</b> Fastdup ermittelt die laufenden Veeam-
-            Dienstidentitäten und User-Namespace-Maps dynamisch. Nur der
-            Immutability-Dienst darf Flags unter den beiden reservierten Wurzeln
-            ändern; der Transportdienst bleibt unprivilegiert.
-          </p>
-          <p lang="en" class="lang-en">
-            <b>Scoped authority:</b> fastdup dynamically resolves the running
-            Veeam service identities and user-namespace maps. Only the
-            immutability service may change flags below the two reserved roots;
-            the transport service remains unprivileged.
-          </p>
-          <p lang="de" class="lang-de">
-            <b>Experimentell:</b> Die XFS-Sicht ist eine prozessgebundene
-            Kompatibilitätsschicht über Fastdup FUSE, kein echtes XFS. Das ist
-            weder Veeam-Zertifizierung noch Support-Zusage oder Performance-SLA.
-          </p>
-          <p lang="en" class="lang-en">
-            <b>Experimental:</b> the XFS view is a process-scoped compatibility
-            layer over fastdup FUSE, not real XFS. This is not Veeam
-            certification, a support statement, or a performance SLA.
-          </p>
-        </div>
-        <div class="evidence-links">
-          <a
-            href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/testing/veeam-service-container-2026-09-20.md"
-            ><span lang="de" class="lang-de">Servicecontainer: Qualifikation</span
-            ><span lang="en" class="lang-en">Service container qualification</span> ↗</a
-          ><a
-            href="https://github.com/ThatIsCraZy/fastdup/blob/main/docs/operations/veeam-service-container.md"
-            ><span lang="de" class="lang-de">Betriebsanleitung</span
-            ><span lang="en" class="lang-en">Operator guide</span> ↗</a
-          >
-        </div>
-      </section>
       <section id="reduction" class="section-shell reduction-section">
         <div class="section-heading">
           <div class="eyebrow">REDUCTION</div>
@@ -889,12 +945,15 @@
           Neue WebUI-Freigaben starten mit Advanced Reduction aus. Abschalten
           verändert nur die Auswahl neuer Encodings; vorhandene abhängige Daten
           bleiben lesbar. Bei fehlenden Kandidaten schreibt fastdup unabhängig
-          weiter.
+          weiter. Ältere Programme ohne Unterstützung für das Similarity-Profil v3
+          können die neuen v3-Indexfamilien aus dem Entwicklungszweig nicht lesen.
         </p>
         <p lang="en" class="lang-en hardware-note">
           New WebUI shares start with Advanced Reduction disabled. Disabling it
           only changes new encoding selection; existing dependent data remains
-          readable. Missing candidates fall back to independent encoding.
+          readable. Missing candidates fall back to independent encoding. Older
+          binaries without Similarity profile v3 support cannot read the new v3
+          index families on the development branch.
         </p>
         <div class="evidence-links">
           <a

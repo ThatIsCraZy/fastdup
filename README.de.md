@@ -32,55 +32,50 @@ HTTPS-WebUI hält die Administration einfach.
 > Verwende es nicht als einzige Kopie wichtiger Daten. Die aktuellen Grenzen
 > sind weiter unten aufgeführt.
 
-## Aktueller Entwicklungsstand · 23. Oktober 2026
+## Aktueller Entwicklungsstand · 30. Dezember 2026
 
-Der Branch `main` enthält die folgenden Änderungen. Der öffentliche Download
-bleibt **v0.8.1 / RPM 0.8.1-1** vom 19. September; die neueren Änderungen sind
-noch nicht in diesem Release enthalten.
+Auf `main` kann Veeam direkt in ein **Linux-Repository im Systemcontainer**
+schreiben. Die WebUI richtet es unter `/repository` ein. Die Integration ist
+experimentell. Der [öffentliche Download](https://github.com/ThatIsCraZy/fastdup/releases/tag/v0.8.1)
+bleibt bei **v0.8.1 / RPM 0.8.1-1** vom 19. September. R56 bis R64 sind
+Entwicklungsstände.
 
-- **Die Commit-Planung nutzt verfügbare CPU-Kapazität.** Advanced Reduction
-  plant Chunks in begrenzten Batches und teilt sich das CPU-Budget mit Ingest
-  und Container-Encoding. Publikationsreihenfolge und Verifikation bleiben
-  erhalten.
-- **Die Hintergrundprüfung benötigt weniger kleine Index-Reads.** Scrub bündelt
-  Base-Lookups und prüft Storage-Header einmal pro immutablem Run innerhalb
-  eines Batches. Gewählte Bases werden weiterhin frisch gelesen und auf Inhalt
-  und Identität geprüft. Worker-Reads erscheinen jetzt korrekt als Recovery
-  Scrub in der Telemetrie.
-- **Similarity findet Kandidaten über Chunk-Längen hinweg.** Bucket-Profil v3
-  entfernt das Längenband; begrenzte Trials und die bisherige Einsparschwelle
-  bleiben erhalten. Bases dürfen höchstens viermal so lang wie das Target sein.
-- **Ein experimentelles Veeam-Linux-Repository ist jetzt integriert.** Die WebUI
-  provisioniert einen isolierten Systemcontainer mit eigener IPv4-Konfiguration,
-  optionaler logischer Quota, Advanced Reduction und begrenzter Hardened
-  Immutability. Ein prozessgebundener Adapter übersetzt Veeams Reflink-Aufrufe in
-  native Metadaten-Clones; der Storage-Kern erlaubt Immutable-Flags nur den
-  erkannten Veeam-Dienstidentitäten und Repository-Wurzeln. Auf einer
-  Labor-Appliance erreichte ein Active Full mit acht Tasks durchschnittlich
-  777 MB/s, ein Veeam-Export erzeugte 7.924 native Clones über 33,2 GB, Backup
-  Validator war erfolgreich und ein normaler Hardened-Job schloss mit
-  geschützten Restore Points ab. Siehe
-  [Qualifikationsbericht](docs/testing/veeam-service-container-2026-09-20.md) und
-  [Betriebsanleitung](docs/operations/veeam-service-container.md). Die Integration
-  bleibt eine experimentelle Kompatibilitätsschicht, kein echtes XFS, keine
-  Veeam-Zertifizierung und keine Support-Zusage.
+FastDup behält bereits geprüfte Indexseiten im RAM und begrenzt, wie viel
+davon ein großer sequenzieller Lesezugriff verdrängen kann. Wenn die
+Veeam-Transportprozesse starten, gibt der Cache für Nutzdaten Speicher frei.
+Gebündelte Indexabfragen sparen kleine Lesezugriffe. Prüfsummen, XFS und das
+Datenträgerformat bleiben erhalten.
 
-### Messungen mit kontrollierten Testdaten
+### Messungen am nativen Veeam-Repository
 
-| Änderung | Vorher → nachher | Messumfang |
-| --- | --- | --- |
-| Commit-Batch-Planung | 48,5 ms → 31 ms Median (**36,1 % kürzer**) | Vier Worker, 128 Targets, simulierte Index-Latenz von 2 ms; DATA im RAM |
-| Scrub-Index-Auflösung | 4.829.184 B → 1.073.152 B (**77,8 % weniger Bytes**) | 128 Base-Keys über drei Exact Runs gestreut; physische Index-Reads |
+| Messung auf einer Test-Appliance | Vergleich | Ergebnis |
+| --- | --- | ---: |
+| Lesen und Schreiben auf beiden Volumes je geschriebenem GiB | R57 → R63 | 484,8 → 308,3 I/Os (−36,4 %) |
+| Davon Schreibvorgänge je GiB | R57 → R63 | 51,0 → 44,2 (−13,3 %) |
+| Vollständiges Rücklesen derselben acht VBK-Dateien | R56 → R64 | 330,0 → 378,5 MiB/s (+14,7 %) |
 
-Das sind isolierte Vergleiche, keine Messungen einer Beschleunigung des gesamten
-Backup-Jobs. Die aktuellen Store- und Appliance-Suites haben **653 Tests**
-bestanden; 20 waren bewusst ausgenommen. Details im
-[Commit-Benchmark und VM-Prüfbericht](docs/testing/commit-similarity-batch-2026-10-23.md)
-und in der [Scrub-Diagnose mit Regressionen](docs/testing/scrub-metadata-reads-2026-10-23.md).
+Die ersten beiden Zeilen vergleichen den Abschnitt von 8 bis 272 GiB zweier
+Active Fulls mit jeweils rund 0,63 % neuen Daten. Fünf Active Fulls mit je
+acht Aufgaben und 4 MB Blockgröße liefen am Nachmittag erfolgreich durch.
+Die beiden R64-Läufe erreichten am FastDup-Mount 732,5 und 698,1 MiB/s.
+Der Anteil neuer Daten und der Cache-Zustand variierten zwischen den Läufen.
 
-**Kompatibilität des Entwicklungsstands:** Ältere Binaries ohne Similarity-Profil
-v3 lehnen v3-Indexfamilien ab. Die gemeinsame Versionsnummer 0.8.1 bedeutet
-keine Downgrade-Kompatibilität.
+Beim Rücklesen über den Mount stimmten alle acht SHA-256-Prüfsummen für
+295,61 GiB mit der Referenz überein. Ein VM-Restore war kein Teil des Tests.
+Alle 40 neuen VBK-Dateien vom Nachmittag trugen das Immutable-Attribut. Den
+acht Dateien vom Morgen fehlte es nach einer Veeam-Zeitsprungwarnung weiterhin.
+
+- [Cache, Gerätezugriffe und Löschschutz](docs/testing/native-cache-2026-12-30.md) ·
+  [Veeam-Blockgrößen von 512 KB bis 4 MB](docs/testing/native-io-2026-12-30.md) ·
+  [Bewertung von XFS](docs/testing/xfs-vs-block-store-2026-12-30.md)
+- [Einrichtung und Betrieb](docs/operations/veeam-service-container.md) ·
+  [Fast Clone und Backup Validator](docs/testing/veeam-service-container-2026-09-20.md)
+- [Parallele Commit-Planung](docs/testing/commit-similarity-batch-2026-10-23.md) ·
+  [Gebündelte Indexabfragen beim Scrub](docs/testing/scrub-metadata-reads-2026-10-23.md)
+
+**Vor einem Downgrade beachten** — Das Similarity-Profil v3 findet Kandidaten
+über verschiedene Chunk-Längen hinweg. Ältere Programme ohne v3-Unterstützung
+können diese Indexfamilien auch bei gleicher Versionsnummer 0.8.1 nicht lesen.
 
 ## Neu in v0.8.1 · 19. September 2026
 
@@ -277,6 +272,10 @@ Die folgenden Benchmarks dokumentieren die Entwicklungsbuilds auf dem Weg
 zu diesem Release; Binary-Hashes und Messgrenzen stehen im jeweiligen Bericht.
 
 ## Gemessener Durchsatz und Speicherbedarf
+
+Die [aktuellen Veeam-Messungen](docs/testing/native-cache-2026-12-30.md)
+betreffen das native Linux-Repository. Die folgenden älteren Versuche zeigen,
+wie die Reduktionsverfahren bei ISO-Uploads über SMB und Linux-Archiven abschneiden.
 
 | Workload | Normale Reduktion | Advanced Reduction |
 | --- | ---: | ---: |
@@ -517,27 +516,42 @@ Evaluation und Storage-Forschung, kein Drop-in-Ersatz.
 
 ## Für Entwickler
 
+Das Projekt verwendet Rust 1.101.0 und Node.js 26. Mit rustup und npm lassen
+sich im Projektverzeichnis dieselben Prüfungen wie in der CI ausführen.
+Wiederhole die Installation bei Änderungen an Toolchain oder UI-Abhängigkeiten.
+
 ```bash
-cd /source/fastdup
-
-export RUSTUP_HOME=/source/fastdup/.artifacts/rustup
-export CARGO_HOME=/source/fastdup/.artifacts/cargo
-export CARGO_TARGET_DIR=/source/fastdup/.artifacts/target
-export TMPDIR=/source/fastdup/.artifacts/tmp
-export PATH=/source/fastdup/.artifacts/cargo/bin:$PATH
-
-mkdir -p "$RUSTUP_HOME" "$CARGO_HOME" "$TMPDIR"
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p fastdup-appliance
+rustup toolchain install --no-self-update
+npm --prefix web/fastdup-ui ci
+./scripts/verify.sh
 ```
 
-Cargo legt `CARGO_TARGET_DIR` selbst an; dieses Verzeichnis nicht vorher
-erstellen.
+Das Skript prüft Rust und die UI parallel. In Rust laufen standardmäßig die
+Bibliothekstests. `./scripts/verify.sh --full` ergänzt die Integrations-,
+Programm- und Dokumentationstests. Beide Varianten prüfen Formatierung,
+Architektur und Clippy und bauen die UI in einem temporären Verzeichnis.
+`npm --prefix web/fastdup-ui run build` aktualisiert die eingebetteten UI-Dateien.
+
+Cargo verwendet `.artifacts/target` und `.artifacts/tmp`. Vor dem ersten
+direkten Cargo-Aufruf in einem frischen Checkout genügt
+`mkdir -p .artifacts/tmp`. Lokale Entwicklungs- und Test-Builds kompilieren
+inkrementell. `CARGO_INCREMENTAL=0` spart bei einmaligen Builds Speicherplatz.
+`CARGO_PROFILE_TEST_DEBUG=line-tables-only` aktiviert Zeilenangaben in
+Test-Backtraces.
+
+Die folgenden Einzelbefehle prüfen mit Clippy zusätzlich Tests und Beispiele
+und bauen das Release-Binary.
+
+```bash
+cargo test --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --release -p fastdup-appliance
+```
 
 - [Verbindliche Domain-Sprache](CONTEXT.md)
 - [Spezifikationen dauerhafter Formate](docs/specs/)
 - [Testpläne](docs/testing/)
+- [Messungen der Build- und Testzeiten](docs/testing/build-time-2026-12-30.md)
 - [Betriebsanleitungen](docs/operations/)
 - [Reproduzierbare Benchmarks](docs/benchmarks/)
 - [Architektur der Control Plane](docs/operations/control-plane.md)
